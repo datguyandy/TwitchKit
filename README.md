@@ -21,7 +21,7 @@ The package is currently pre-1.0. It provides typed authentication, token storag
 Add TwitchKit as a Swift Package dependency:
 
 ```swift
-.package(url: "https://github.com/AndrewBeshay/TwitchKit.git", from: "0.5.0")
+.package(url: "https://github.com/AndrewBeshay/TwitchKit.git", from: "0.6.0")
 ```
 
 Then add the product to your target:
@@ -54,6 +54,12 @@ _ = try await twitch.auth.pollDeviceCode(authorization, scopes: [.userReadChat, 
 If you use a browser flow instead (the legacy implicit grant has no refresh token), present it with `ASWebAuthenticationSession` and check the `state` on the way back:
 
 ```swift
+let twitch = TwitchClient(
+    clientID: "<your client id>",
+    redirectURI: "https://auth.example.com/twitch/callback",
+    tokenNamespace: "primary-account"
+)
+
 let state = TwitchOAuthClient.makeState()
 let url = twitch.auth.implicitGrantURL(scopes: [.userReadChat], state: state)
 
@@ -73,7 +79,7 @@ session.presentationContextProvider = contextProvider
 session.start()
 ```
 
-`TwitchOAuthClient.parseCallback(_:expectedState:)` does the parsing and state check alone, returning the token or authorization code. Prefer an HTTPS (universal link) callback over a custom URL scheme, which another app can claim.
+`TwitchOAuthClient.parseCallback(_:expectedState:expectedRedirectURI:)` does the parsing and state check alone, returning the token or authorization code. Prefer an HTTPS (universal link) callback over a custom URL scheme, which another app can claim.
 
 For server-backed apps that can protect a client secret (never ship a client secret in an app):
 
@@ -81,6 +87,7 @@ For server-backed apps that can protect a client secret (never ship a client sec
 let twitch = TwitchClient(
     clientID: "<your client id>",
     clientSecret: "<your client secret>",
+    redirectURI: "https://auth.example.com/twitch/callback",
     tokenNamespace: "primary-account"
 )
 
@@ -123,7 +130,7 @@ let emotes = try await twitch.api.fetchGlobalEmotes()
 
 Lookups that can legitimately find nothing return an optional: `fetchUser(id:)`, `fetchUser(login:)`, `fetchGame(id:)`, `fetchChannelInfo(broadcasterID:)`, `fetchStream(userID:)` (`nil` while offline), and similar. Reads that always have a result, such as `fetchUser()` for the token's user or `fetchChatSettings`, and every write return their result directly. `HelixError.notFound` always means Twitch answered HTTP 404.
 
-Current Helix coverage includes users, channels, streams, games, chat, moderation, EventSub management, ads, analytics, Bits, conduits, entitlements, extensions, Guest Star, followed channels/streams, channel editors, search, schedules, charity, Hype Train, polls, predictions, raids, stream markers, goals, channel points rewards/redemptions, subscriptions, clips, tags, teams, videos, and whispers.
+Current Helix coverage includes users, channels, streams, games, chat, moderation, EventSub management, ads, analytics, Bits, conduits, entitlements, extensions, Guest Star, followed channels/streams, channel editors, search, schedules, charity, Hype Train, polls, predictions, raids, stream markers, goals, channel points rewards/redemptions, subscriptions, clips, teams, videos, and whispers.
 
 Paginated endpoints are available as either single pages or lazy async sequences:
 
@@ -341,13 +348,13 @@ When you create a webhook subscription, `EventSubSubscriptionTransport.webhook(c
 
 | Area | Subscription builders | Typed notification payloads |
 | --- | --- | --- |
-| Chat | Chat messages, notifications, clear events, message deletion, chat settings, user message hold/update, shared chat sessions | Chat messages, notifications, clear events, message deletion, chat settings, user message hold/update |
+| Chat | Chat messages, notifications, clear events, message deletion, chat settings, user message hold/update, shared chat sessions | Chat messages, notifications, clear events, message deletion, chat settings, user message hold/update, shared chat sessions |
 | Subscriptions | Subscribe, end, gift, message | Subscribe, end, gift, message |
-| Moderation | Ban, unban, moderator add/remove, moderate, unban requests, VIP add/remove, warnings, Shield Mode, suspicious users | Ban, unban, moderator add/remove, moderate, unban requests, VIP add/remove, warnings, Shield Mode |
-| Channel points | Automatic redemptions, custom rewards, custom reward redemptions, power-up redemptions | Automatic redemptions, custom rewards, custom reward redemptions |
+| Moderation | Ban, unban, moderator add/remove, moderate, unban requests, VIP add/remove, warnings, Shield Mode, suspicious users | Ban, unban, moderator add/remove, moderate, unban requests, VIP add/remove, warnings, Shield Mode, suspicious users |
+| Channel points | Automatic redemptions, custom rewards, custom reward redemptions, power-up redemptions | Automatic redemptions, custom rewards, custom reward redemptions, power-up redemptions |
 | Creator engagement | Polls, predictions, goals, Hype Train, charity campaigns/donations, raids, shoutouts, follows, cheers | Polls, predictions, goals, Hype Train, charity campaigns/donations, raids, shoutouts, follows, cheers |
-| Streams and users | Stream online/offline, user authorization grant/revoke, user update, whispers | Stream online/offline |
-| Platform/specialized | AutoMod, conduits, drops, extension bits, Guest Star, user authorization/update, whispers | AutoMod, conduits, drops, extension bits, Guest Star, user authorization/update, whispers |
+| Streams and users | Stream online/offline, user authorization grant/revoke, user update, whispers | Stream online/offline, user authorization grant/revoke, user update, whispers |
+| Platform/specialized | AutoMod, conduits, drops, extension bits, Guest Star | AutoMod, conduits, drops, extension bits, Guest Star |
 
 Known EventSub subscription types that do not yet have dedicated field-level models decode as `.known(EventSubKnownEvent)` with the original JSON payload preserved. Future Twitch types decode as `.unknown(type:payload:)`.
 

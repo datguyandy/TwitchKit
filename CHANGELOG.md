@@ -6,6 +6,58 @@ TwitchKit follows semantic versioning while it is pre-1.0. During the 0.x series
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-11
+
+### Added
+
+- Auth: `TwitchClient.init` accepts `redirectURI` and `keychainAccessGroup`, and exposes `appTokenProvider` so callers can call `revoke()` on shutdown or secret rotation. `TwitchAuth.init` also accepts `keychainAccessGroup`.
+- Auth: `OAuthToken.idToken` preserves the OpenID Connect `id_token` JWT returned by OIDC authorization code exchanges and redacts it from `description`, `debugDescription`, and `dump(_:)`.
+- Auth: `TwitchOAuthClient.parseCallback(_:expectedState:expectedRedirectURI:)` and `TwitchAuth.authenticate(withCallbackURL:expectedState:expectedRedirectURI:)` support redirect-URI validation (automatically enforced by `authenticate` when a non-default `redirectURI` is configured).
+- Keychain: `KeychainError.deleteFailed(OSStatus)` so Keychain deletion failures surface instead of being silently ignored.
+- EventSub: `EventSubDropEntitlementGrant.Grant` and `EventSubDropEntitlementGrant.grants` preserve each individual grant's `id` alongside its entitlement payload in batched `drop.entitlement.grant` notifications for per-event deduplication.
+- EventSub: `EventSubPoll.endsAt` (scheduled end time for `channel.poll.begin`/`.progress`) and `EventSubUnbanRequest` resolution fields (`createdAt`, `status`, `resolutionText`, `moderatorUserID`/`Login`/`Name`).
+- Helix: `resolveUnbanRequest` accepts optional `resolutionText`; `HelixResponse.template` captures root-level emote CDN templates; `HelixClient` parses RFC 9110 HTTP-date `Retry-After` headers.
+- Models: `Hashable` conformance on the 7 string enums in `TwitchStringEnum.swift`, `EventSubSubscriptionStatus`, and `NetworkPathStatus`; `Equatable` on `SendChatMessageResponse`, `SendChatMessageResponse.DropReason`, and `NetworkPathStatus`; `TwitchStreamType` adds `.playlist`, `.watchParty`, `.premiere`, and `.rerun`; `public init` added to `ChannelStreamSchedulePage`, `EventSubKnownEvent`, `EventSubChatNotification.Empty`, and `EventSubModerate.Empty`.
+
+### Changed
+
+- **Breaking — model nullability & types:**
+  - `ChannelStreamScheduleSegment.endTime` is now `Date?` (Twitch sends `null` for open-ended segments).
+  - `EventSubChatNotification.chatterUserID`, `chatterUserLogin`, and `chatterUserName` are now `String?` (Twitch sends `null` when `chatterIsAnonymous == true`).
+  - `ExtensionPubSubMessage.broadcasterID` is now `String? = nil` so global PubSub broadcasts (`isGlobalBroadcast: true`) can omit `broadcaster_id`.
+  - `EventSubChannelPointsAutomaticRewardRedemption.Reward.unlockedEmote` is now `Emote?` (matching Twitch's `{"id", "name"}` v1 payload) instead of `TwitchEmote?`.
+  - `ChannelStreamScheduleSegmentCreate.duration` and `ChannelStreamScheduleSegmentUpdate.duration` are now `Int?` (minutes, `30...1380`), matching Twitch's updated schema; deprecated `duration: String?` initializers remain for compatibility.
+  - `KeychainTokenStore` separates `namespace: "default"` from `namespace: nil` and percent-encodes account key components (existing namespaced tokens, including dotted namespaces, migrate automatically on first load).
+- **Security hardening:**
+  - `URLSessionHTTPClient.ephemeralSession` refuses HTTP 3xx redirects so `Authorization`, `Client-Id`, and form-encoded OAuth POST bodies are never replayed to a redirect target.
+  - Static `EventSubWebhookVerifier.isValid` and `isSignatureValid` reject empty/invalid secrets and empty `messageID`; `isTimestampFresh` rejects negative `maxAge`; HMAC verification streams `body` without copying and uses CryptoKit's constant-time `==`.
+  - `TwitchOAuthClient.parseCallback` keeps query and fragment parameters strictly separate per RFC 6749, rejecting hybrid `?code=...#access_token=...` callbacks, query-string `access_token`, and duplicate parameter names.
+  - `ExtensionSecret.content` and `GuestStarSettings.browserSourceToken` are redacted from `description`, `debugDescription`, and `dump(_:)`.
+- Helix: `fetchConduitShardsPage` and `conduitShards` omit the unsupported `first` parameter (deprecated `first: Int?` / `pageSize: Int?` overloads remain for compatibility); `EventSubConduitShardTransport.validate()` rejects `.conduit` and `.unknown`.
+- Documentation: `AuthenticationGuide.md` now recommends Device Code flow (Public client, no secret) for apps and server-only Authorization Code flow with HTTPS redirects, aligning with `README.md`.
+
+### Fixed
+
+- Auth: serialized token storage mutations (`setToken`, `logout`, refresh persistence) in FIFO order so concurrent refreshes cannot defeat account replacement, superseded saves cannot delete a newer login, and failed `setToken` calls leave the cached session and in-flight refresh intact.
+- Auth: `logout(revokingToken: true)` detaches any in-flight refresh without blocking, still revokes the token on Twitch if Keychain deletion fails (then rethrows the delete error), and revokes newly minted tokens from superseded refreshes once Twitch responds.
+- Auth: `validateCurrentToken()` captures `tokenRevision` before post-refresh validation, forgets refreshed tokens rejected by Twitch, returns `.signedOut` on concurrent logout, and bounds recursion; `accessToken()` never returns a logged-out token after a proactive-refresh race; non-JSON 400/401/403 responses from proxies/WAFs/captive portals no longer destroy the session.
+- Auth: `authenticate(withCallbackURL:expectedState:)` populates implicit-grant `expiresIn` and `scope` from `/oauth2/validate`; `pollDeviceCode` clamps sleeps to `deadline`; `validations(every:)` guards against non-positive intervals; `TwitchAppTokenProvider.requestToken()` checks cancellation and avoids redundant post-revoke requests.
+- Keychain: `KeychainStore.save` retries `SecItemUpdate` on `errSecDuplicateItem`; `KeychainStore.delete` throws `KeychainError.deleteFailed` instead of swallowing errors; legacy namespace migration deletes the old key only after the new-key save succeeds.
+- EventSub: fixed lifecycle races in `cleanupFailedConnection`, `disconnect()` cancelling `inFlightConnect`, cancelled `connect()` attempts waiting on an interrupted reconnect ladder, `waitForWelcome` when `session_welcome` arrives immediately after `resume()`, `session_reconnect` handoff (`pendingReconnectTask`), `handleMessage` socket-identity guards, keepalive watchdog TOCTOU, `handlePathStatus` and `nextReconnectDelay` cancellation, and `removeSubscription` generation/session rollback.
+- EventSub: close code `4003` (`connection unused`) with no desired subscriptions parks in `.disconnected` instead of looping every 10s; 409 Conflict subscriptions without a top-level `id` resolve their live ID on `unsubscribe()`; dedup eviction is amortized O(1) and excludes keepalives; `ChatRoom.joinChat` guards stale-generation creates and recreates missing subscriptions on racing joins.
+- Helix: 401 refresh-and-retry now runs inside the 429/503 retry loop (refreshing the `Authorization` header after backoff sleeps); fixed `HelixRateLimit.secondsUntilReset` Double-to-Int overflow trap; `HelixPagedSequence` stops on multi-step cursor cycles; fixed `sendExtensionChatMessage` (`broadcaster_id` query parameter), `StreamMarker.url` (`"URL"` key), `ChannelStreamSchedule` null `segments` and populated `metadata`, `fetchChannelICalendar` invalid UTF-8 check, raw-data endpoints wrapping `HelixError.decodingFailed`, per-endpoint pagination/ID bounds (`polls`, `predictions`, `entitlements/drops`, `streams`, `extensions/live`), and emote root `template` propagation + `"animated"` → `"static"` fallback.
+- Models: `TwitchChannel` tolerates `"tags": null`; `EventSubChatNotification.Raid` and `EventSubCharityCampaign`/`Donation` tolerate empty-string URLs; `SubscriptionTier` matches `"prime"` case-insensitively; `TwitchKeyCase.snakeCase` round-trips `url1X`/`imageURL1X` to `url_1x`/`image_url_1x`.
+
+### Migration notes
+
+- **`ChannelStreamScheduleSegment.endTime`** is now optional (`Date?`); unwrap or default where read.
+- **`EventSubChatNotification.chatterUserID`/`Login`/`Name`** are now optional (`String?`) to support anonymous chat notices.
+- **`ExtensionPubSubMessage.broadcasterID`** is now `String?`; reads expecting non-optional `String` should unwrap.
+- **`EventSubChannelPointsAutomaticRewardRedemption.Reward.unlockedEmote`** is now `Reward.Emote?` instead of `TwitchEmote?`.
+- **`KeychainError`** gains `.deleteFailed(OSStatus)` and **`TwitchStreamType`** gains `.playlist`, `.watchParty`, `.premiere`, `.rerun` (exhaustive switches need cases for them; values like `"rerun"` now decode as `.rerun` rather than `.unknown("rerun")`).
+- **`KeychainTokenStore(clientID:namespace: "default")`** now uses a separate key from `namespace: nil` so the two can no longer collide.
+- **`ChannelStreamScheduleSegmentCreate`/`Update.duration`** is now `Int?`; deprecated `String?` overloads still compile and log a warning on non-numeric strings.
+
 ## [0.5.0] - 2026-10-18
 
 ### Added
