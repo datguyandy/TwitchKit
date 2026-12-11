@@ -11,6 +11,12 @@ public struct EventSubKnownEvent: Sendable, Equatable {
 
     /// The original JSON payload bytes for the event.
     public let payload: Data
+
+    /// Creates a known event directly, for example in tests or SwiftUI previews.
+    public init(type: EventSubKnownEventType, payload: Data) {
+        self.type = type
+        self.payload = payload
+    }
 }
 
 /// EventSub notification types currently published by Twitch.
@@ -929,7 +935,8 @@ public struct EventSubChannelPointsAutomaticRewardRedemption: Codable, Sendable,
         public let type: String
         /// The reward cost, as sent by version 1.
         public let cost: Int?
-        public let unlockedEmote: TwitchEmote?
+        /// The emote unlocked by a version 1 `random_sub_emote_unlock` reward (`{"id", "name"}`).
+        public let unlockedEmote: Emote?
         /// The Channel Points spent, as sent by version 2.
         public let channelPoints: Int?
         /// The emote associated with the reward, as sent by version 2.
@@ -939,7 +946,7 @@ public struct EventSubChannelPointsAutomaticRewardRedemption: Codable, Sendable,
         public init(
             type: String,
             cost: Int? = nil,
-            unlockedEmote: TwitchEmote? = nil,
+            unlockedEmote: Emote? = nil,
             channelPoints: Int? = nil,
             emote: Emote? = nil
         ) {
@@ -1096,9 +1103,12 @@ public struct EventSubChatNotification: Decodable, Sendable, Equatable {
     public let broadcasterUserID: String
     public let broadcasterUserLogin: String
     public let broadcasterUserName: String
-    public let chatterUserID: String
-    public let chatterUserLogin: String
-    public let chatterUserName: String
+    /// `nil` when `chatterIsAnonymous` is `true` (e.g., anonymous gift subs).
+    public let chatterUserID: String?
+    /// `nil` when `chatterIsAnonymous` is `true`.
+    public let chatterUserLogin: String?
+    /// `nil` when `chatterIsAnonymous` is `true`.
+    public let chatterUserName: String?
     public let chatterIsAnonymous: Bool?
     public let color: String?
     public let badges: [ChatBadge]
@@ -1157,9 +1167,9 @@ public struct EventSubChatNotification: Decodable, Sendable, Equatable {
         broadcasterUserID: String,
         broadcasterUserLogin: String,
         broadcasterUserName: String,
-        chatterUserID: String,
-        chatterUserLogin: String,
-        chatterUserName: String,
+        chatterUserID: String? = nil,
+        chatterUserLogin: String? = nil,
+        chatterUserName: String? = nil,
         chatterIsAnonymous: Bool? = nil,
         color: String? = nil,
         badges: [ChatBadge],
@@ -1470,6 +1480,19 @@ public struct EventSubChatNotification: Decodable, Sendable, Equatable {
             self.viewerCount = viewerCount
             self.profileImageURL = profileImageURL
         }
+
+        private enum CodingKeys: String, CodingKey {
+            case userID, userLogin, userName, viewerCount, profileImageURL
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            userID = try container.decode(String.self, forKey: .userID)
+            userLogin = try container.decode(String.self, forKey: .userLogin)
+            userName = try container.decode(String.self, forKey: .userName)
+            viewerCount = try container.decode(Int.self, forKey: .viewerCount)
+            profileImageURL = try container.decodeFlexibleURLIfPresent(forKey: .profileImageURL)
+        }
     }
 
     public struct PayItForward: Codable, Sendable, Equatable {
@@ -1528,7 +1551,9 @@ public struct EventSubChatNotification: Decodable, Sendable, Equatable {
         }
     }
 
-    public struct Empty: Codable, Sendable, Equatable {}
+    public struct Empty: Codable, Sendable, Equatable {
+        public init() {}
+    }
 }
 
 /// The kind of a `channel.chat.notification` notice.
@@ -2054,7 +2079,9 @@ public struct EventSubModerate: Codable, Sendable, Equatable {
         }
     }
 
-    public struct Empty: Codable, Sendable, Equatable {}
+    public struct Empty: Codable, Sendable, Equatable {
+        public init() {}
+    }
 }
 
 public struct EventSubGuestStarSession: Codable, Sendable, Equatable {
@@ -2329,6 +2356,9 @@ public struct EventSubPoll: Codable, Sendable, Equatable {
     public let status: TwitchPollStatus?
     public let durationSeconds: Int?
     public let startedAt: Date
+    /// Scheduled end time sent by `channel.poll.begin` and `channel.poll.progress`.
+    public let endsAt: Date?
+    /// Actual end time sent by `channel.poll.end`.
     public let endedAt: Date?
 
     /// Creates a value directly, for example in tests or SwiftUI previews.
@@ -2344,6 +2374,7 @@ public struct EventSubPoll: Codable, Sendable, Equatable {
         status: TwitchPollStatus? = nil,
         durationSeconds: Int? = nil,
         startedAt: Date,
+        endsAt: Date? = nil,
         endedAt: Date? = nil
     ) {
         self.id = id
@@ -2357,6 +2388,7 @@ public struct EventSubPoll: Codable, Sendable, Equatable {
         self.status = status
         self.durationSeconds = durationSeconds
         self.startedAt = startedAt
+        self.endsAt = endsAt
         self.endedAt = endedAt
     }
 
@@ -2671,12 +2703,12 @@ public struct EventSubCharityCampaign: Decodable, Sendable, Equatable {
             ?? campaign.decode(String.self, forKey: .broadcasterName)
         charityName = try container.decode(String.self, forKey: .charityName)
         charityDescription = try container.decode(String.self, forKey: .charityDescription)
-        charityLogo = try container.decodeIfPresent(URL.self, forKey: .charityLogo)
-        charityWebsite = try container.decodeIfPresent(URL.self, forKey: .charityWebsite)
+        charityLogo = try container.decodeFlexibleURLIfPresent(forKey: .charityLogo)
+        charityWebsite = try container.decodeFlexibleURLIfPresent(forKey: .charityWebsite)
         currentAmount = try container.decode(CharityAmount.self, forKey: .currentAmount)
         targetAmount = try container.decode(CharityAmount.self, forKey: .targetAmount)
-        startedAt = try container.decodeIfPresent(Date.self, forKey: .startedAt)
-        stoppedAt = try container.decodeIfPresent(Date.self, forKey: .stoppedAt)
+        startedAt = try container.decodeFlexibleDateIfPresent(forKey: .startedAt)
+        stoppedAt = try container.decodeFlexibleDateIfPresent(forKey: .stoppedAt)
     }
 
     /// Creates a value directly, for example in tests or SwiftUI previews.
@@ -2753,6 +2785,31 @@ public struct EventSubCharityDonation: Decodable, Sendable, Equatable {
         self.charityLogo = charityLogo
         self.charityWebsite = charityWebsite
         self.amount = amount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, campaignID
+        case broadcasterUserID, broadcasterUserLogin, broadcasterUserName
+        case userID, userLogin, userName
+        case charityName, charityDescription, charityLogo, charityWebsite
+        case amount
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        campaignID = try container.decode(String.self, forKey: .campaignID)
+        broadcasterUserID = try container.decode(String.self, forKey: .broadcasterUserID)
+        broadcasterUserLogin = try container.decode(String.self, forKey: .broadcasterUserLogin)
+        broadcasterUserName = try container.decode(String.self, forKey: .broadcasterUserName)
+        userID = try container.decode(String.self, forKey: .userID)
+        userLogin = try container.decode(String.self, forKey: .userLogin)
+        userName = try container.decode(String.self, forKey: .userName)
+        charityName = try container.decode(String.self, forKey: .charityName)
+        charityDescription = try container.decode(String.self, forKey: .charityDescription)
+        charityLogo = try container.decodeFlexibleURLIfPresent(forKey: .charityLogo)
+        charityWebsite = try container.decodeFlexibleURLIfPresent(forKey: .charityWebsite)
+        amount = try container.decode(CharityAmount.self, forKey: .amount)
     }
 }
 
@@ -2907,7 +2964,20 @@ public struct EventSubUnbanRequest: Codable, Sendable, Equatable {
     public let userID: String
     public let userLogin: String
     public let userName: String
+    /// Message submitted by the banned user (`channel.unban_request.create`).
     public let text: String?
+    /// Creation timestamp (`channel.unban_request.create`).
+    public let createdAt: Date?
+    /// Resolution outcome (`approved`, `denied`, `canceled`) sent by `channel.unban_request.resolve`.
+    public let status: UnbanRequestStatus?
+    /// Moderator's optional note sent by `channel.unban_request.resolve`.
+    public let resolutionText: String?
+    /// Resolving moderator's ID (`channel.unban_request.resolve`).
+    public let moderatorUserID: String?
+    /// Resolving moderator's login (`channel.unban_request.resolve`).
+    public let moderatorUserLogin: String?
+    /// Resolving moderator's display name (`channel.unban_request.resolve`).
+    public let moderatorUserName: String?
 
     /// Creates a value directly, for example in tests or SwiftUI previews.
     public init(
@@ -2918,7 +2988,13 @@ public struct EventSubUnbanRequest: Codable, Sendable, Equatable {
         userID: String,
         userLogin: String,
         userName: String,
-        text: String? = nil
+        text: String? = nil,
+        createdAt: Date? = nil,
+        status: UnbanRequestStatus? = nil,
+        resolutionText: String? = nil,
+        moderatorUserID: String? = nil,
+        moderatorUserLogin: String? = nil,
+        moderatorUserName: String? = nil
     ) {
         self.id = id
         self.broadcasterUserID = broadcasterUserID
@@ -2928,6 +3004,12 @@ public struct EventSubUnbanRequest: Codable, Sendable, Equatable {
         self.userLogin = userLogin
         self.userName = userName
         self.text = text
+        self.createdAt = createdAt
+        self.status = status
+        self.resolutionText = resolutionText
+        self.moderatorUserID = moderatorUserID
+        self.moderatorUserLogin = moderatorUserLogin
+        self.moderatorUserName = moderatorUserName
     }
 }
 
@@ -3118,16 +3200,69 @@ public struct EventSubConduitShardDisabled: Codable, Sendable, Equatable {
 }
 
 public struct EventSubDropEntitlementGrant: Codable, Sendable, Equatable {
+    /// The grant event ID (or the first grant's ID when Twitch delivered a batch;
+    /// inspect ``grants`` to deduplicate every individual event in a batch).
     public let id: String?
+    /// Flattened entitlement payloads across this grant (or batch).
     public let data: [Entitlement]?
+    /// Individual grant records preserving each event's `id` alongside its
+    /// entitlement payload when Twitch delivers batched `drop.entitlement.grant`
+    /// notifications (`events: [{"id": ..., "data": ...}, ...]`).
+    public let grants: [Grant]?
 
     /// Creates a value directly, for example in tests or SwiftUI previews.
     public init(
         id: String? = nil,
-        data: [Entitlement]? = nil
+        data: [Entitlement]? = nil,
+        grants: [Grant]? = nil
     ) {
         self.id = id
         self.data = data
+        self.grants = grants
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case data
+        case grants
+    }
+
+    /// Twitch sends `data` as a single object per grant item (`{"id": "...", "data": { ... }}`),
+    /// while some fixtures encode `data` as an array; accept both forms.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedID = try container.decodeIfPresent(String.self, forKey: .id)
+        id = decodedID
+        let decodedData: [Entitlement]?
+        if let list = try? container.decodeIfPresent([Entitlement].self, forKey: .data) {
+            decodedData = list
+        } else if let single = try container.decodeIfPresent(Entitlement.self, forKey: .data) {
+            decodedData = [single]
+        } else {
+            decodedData = nil
+        }
+        data = decodedData
+        if let decodedGrants = try container.decodeIfPresent([Grant].self, forKey: .grants) {
+            grants = decodedGrants
+        } else if let decodedData, !decodedData.isEmpty {
+            grants = decodedData.map { Grant(id: decodedID, data: $0) }
+        } else if let decodedID {
+            grants = [Grant(id: decodedID, data: nil)]
+        } else {
+            grants = nil
+        }
+    }
+
+    /// One grant item from a `drop.entitlement.grant` notification, pairing
+    /// Twitch's per-event deduplication `id` with its entitlement payload.
+    public struct Grant: Codable, Sendable, Equatable {
+        public let id: String?
+        public let data: Entitlement?
+
+        public init(id: String? = nil, data: Entitlement? = nil) {
+            self.id = id
+            self.data = data
+        }
     }
 
     public struct Entitlement: Codable, Sendable, Equatable {

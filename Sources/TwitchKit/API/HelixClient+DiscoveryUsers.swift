@@ -135,7 +135,11 @@ extension HelixClient {
     public func fetchUserActiveExtensions(userID: String? = nil) async throws -> UserActiveExtensions {
         let queryItems = userID.map { [URLQueryItem(name: "user_id", value: $0)] }
         let data = try await requestRawData(endpoint: "users/extensions", queryItems: queryItems)
-        return try JSONDecoder.twitch().decode(UserActiveExtensions.self, from: data)
+        do {
+            return try JSONDecoder.twitch().decode(UserActiveExtensions.self, from: data)
+        } catch {
+            throw HelixError.decodingFailed(error.localizedDescription)
+        }
     }
 
     /// Updates active extensions for the authenticated user.
@@ -145,7 +149,11 @@ extension HelixClient {
             method: "PUT",
             body: try JSONEncoder.twitch().encode(UserActiveExtensions(data: extensions))
         )
-        return try JSONDecoder.twitch().decode(UserActiveExtensions.self, from: data)
+        do {
+            return try JSONDecoder.twitch().decode(UserActiveExtensions.self, from: data)
+        } catch {
+            throw HelixError.decodingFailed(error.localizedDescription)
+        }
     }
 }
 

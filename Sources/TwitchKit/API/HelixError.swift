@@ -132,7 +132,12 @@ public struct HelixRateLimit: Sendable, Equatable {
     /// The number of seconds until `resetAt`, rounded up to avoid retrying too early.
     public func secondsUntilReset(relativeTo date: Date = .now) -> Int? {
         guard let resetAt else { return nil }
-        return max(0, Int(ceil(resetAt.timeIntervalSince(date))))
+        let interval = resetAt.timeIntervalSince(date)
+        guard interval.isFinite else { return nil }
+        let rounded = ceil(interval)
+        if rounded <= 0 { return 0 }
+        if rounded >= Double(Int.max) { return Int.max }
+        return Int(rounded)
     }
 
     /// The preferred retry delay for a rate-limited request.
@@ -167,12 +172,40 @@ public struct TwitchOAuthError: Decodable, Sendable, Equatable {
     public let status: Int?
     public let message: String
     public let errorDescription: String?
+    /// `true` when constructed as a synthetic fallback for an unparseable HTTP
+    /// error body (e.g. an HTML page from a proxy, WAF, or captive portal)
+    /// rather than a structured Twitch OAuth JSON error.
+    let isFallbackResponse: Bool
 
     public init(error: String, status: Int? = nil, message: String? = nil, errorDescription: String? = nil) {
+        self.init(
+            error: error,
+            status: status,
+            message: message,
+            errorDescription: errorDescription,
+            isFallbackResponse: false
+        )
+    }
+
+    private init(
+        error: String,
+        status: Int?,
+        message: String?,
+        errorDescription: String?,
+        isFallbackResponse: Bool
+    ) {
         self.error = error
         self.status = status
         self.message = message ?? errorDescription ?? error
         self.errorDescription = errorDescription
+        self.isFallbackResponse = isFallbackResponse
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.error == rhs.error
+            && lhs.status == rhs.status
+            && lhs.message == rhs.message
+            && lhs.errorDescription == rhs.errorDescription
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -188,11 +221,11 @@ public struct TwitchOAuthError: Decodable, Sendable, Equatable {
         let status = try container.decodeIfPresent(Int.self, forKey: .status)
         let message = try container.decodeIfPresent(String.self, forKey: .message)
         let errorDescription = try container.decodeIfPresent(String.self, forKey: .errorDescription)
-        self.init(error: error, status: status, message: message, errorDescription: errorDescription)
+        self.init(error: error, status: status, message: message, errorDescription: errorDescription, isFallbackResponse: false)
     }
 
     static func fallback(status: Int, message: String) -> Self {
-        Self(error: "HTTP \(status)", status: status, message: message)
+        Self(error: "HTTP \(status)", status: status, message: message, errorDescription: nil, isFallbackResponse: true)
     }
 
     /// Whether Twitch reports `code`, in either the `error` or the `message`
@@ -259,6 +292,9 @@ public struct HelixResponse<T: Decodable & Sendable>: Decodable, Sendable {
     /// Maximum EventSub subscription cost allowed, when returned by Twitch.
     public let maxTotalCost: Int?
 
+    /// Top-level CDN URL template returned by Twitch emote endpoints.
+    public let template: String?
+
     /// HTTP metadata attached by `HelixClient`.
     public let metadata: HelixResponseMetadata?
 
@@ -268,6 +304,7 @@ public struct HelixResponse<T: Decodable & Sendable>: Decodable, Sendable {
         total: Int? = nil,
         totalCost: Int? = nil,
         maxTotalCost: Int? = nil,
+        template: String? = nil,
         metadata: HelixResponseMetadata? = nil
     ) {
         self.data = data
@@ -275,6 +312,7 @@ public struct HelixResponse<T: Decodable & Sendable>: Decodable, Sendable {
         self.total = total
         self.totalCost = totalCost
         self.maxTotalCost = maxTotalCost
+        self.template = template
         self.metadata = metadata
     }
 
@@ -284,6 +322,7 @@ public struct HelixResponse<T: Decodable & Sendable>: Decodable, Sendable {
         case total
         case totalCost
         case maxTotalCost
+        case template
     }
 
     public init(from decoder: any Decoder) throws {
@@ -293,6 +332,7 @@ public struct HelixResponse<T: Decodable & Sendable>: Decodable, Sendable {
         total = try container.decodeIfPresent(Int.self, forKey: .total)
         totalCost = try container.decodeIfPresent(Int.self, forKey: .totalCost)
         maxTotalCost = try container.decodeIfPresent(Int.self, forKey: .maxTotalCost)
+        template = try container.decodeIfPresent(String.self, forKey: .template)
         metadata = nil
     }
 
@@ -385,6 +425,7 @@ public struct HelixPagedSequence<Element: Sendable>: AsyncSequence, Sendable {
         private var buffer: [Element] = []
         private var bufferIndex = 0
         private var nextCursor: String?
+        private var seenCursors: Set<String> = []
         private var shouldFetchPage = true
         private let fetchPage: @Sendable (String?) async throws -> HelixPage<Element>
 
@@ -404,13 +445,20 @@ public struct HelixPagedSequence<Element: Sendable>: AsyncSequence, Sendable {
                 }
 
                 let requestedCursor = nextCursor
+                if let requestedCursor {
+                    seenCursors.insert(requestedCursor)
+                }
                 let page = try await fetchPage(requestedCursor)
                 buffer = page.data
                 bufferIndex = 0
                 nextCursor = page.nextCursor
-                // Stop when Twitch hands back the cursor that was just
-                // requested: following it would fetch the same page forever.
-                shouldFetchPage = page.nextCursor != nil && page.nextCursor != requestedCursor
+                // Stop when Twitch hands back a cursor we already requested
+                // (including multi-step cycles): following it would loop forever.
+                if let candidate = page.nextCursor, !seenCursors.contains(candidate) {
+                    shouldFetchPage = true
+                } else {
+                    shouldFetchPage = false
+                }
 
                 if buffer.isEmpty, !shouldFetchPage {
                     return nil
@@ -482,5 +530,39 @@ enum TwitchDateParser {
 
     static func string(from date: Date) -> String {
         fractional.format(date)
+    }
+}
+
+extension KeyedDecodingContainer {
+    /// Decodes an optional Twitch ISO-8601 date, treating empty strings (`""`)
+    /// as `nil` instead of failing with `dataCorrupted`.
+    func decodeFlexibleDateIfPresent(forKey key: Key) throws -> Date? {
+        guard let raw = try decodeIfPresent(String.self, forKey: key), !raw.isEmpty else {
+            return nil
+        }
+        guard let parsed = TwitchDateParser.date(from: raw) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: key,
+                in: self,
+                debugDescription: "Invalid Twitch ISO-8601 date: \(raw)"
+            )
+        }
+        return parsed
+    }
+
+    /// Decodes an optional URL, treating empty strings (`""`) as `nil` instead
+    /// of failing with `dataCorrupted`.
+    func decodeFlexibleURLIfPresent(forKey key: Key) throws -> URL? {
+        guard let raw = try decodeIfPresent(String.self, forKey: key), !raw.isEmpty else {
+            return nil
+        }
+        guard let url = URL(string: raw) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: key,
+                in: self,
+                debugDescription: "Invalid URL string: \(raw)"
+            )
+        }
+        return url
     }
 }

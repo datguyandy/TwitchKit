@@ -20,8 +20,8 @@ Use ``TwitchKit/ChannelInfoUpdate`` to keep update call sites readable as Twitch
 
 ```swift
 let update = ChannelInfoUpdate(
-    gameID: "509658",
-    title: "Building a Swift Twitch SDK"
+    title: "Building a Swift Twitch SDK",
+    gameID: "509658"
 )
 
 try await client.api.updateChannelInfo(
@@ -58,7 +58,7 @@ let chatters = try await client.api.fetchChattersPage(
 ## Moderation
 
 ```swift
-try await client.api.banUser(
+_ = try await client.api.banUser(
     broadcasterID: "<#Broadcaster ID#>",
     moderatorID: "<#Moderator ID#>",
     userID: "<#User ID#>",
@@ -156,7 +156,7 @@ try await client.api.deleteAllEventSubSubscriptions(
 
 ## Pagination
 
-Many Twitch APIs return paginated ``TwitchKit/HelixResponse`` values. Page methods return one response at a time:
+Many Twitch APIs return paginated ``TwitchKit/HelixPage`` values. Page methods return one page at a time:
 
 ```swift
 let page = try await client.api.fetchStreamsPage(
@@ -195,4 +195,4 @@ Pass `.never` to handle every 429 and 503 yourself.
 
 ## Coverage
 
-TwitchKit includes typed helpers for the public Helix families in Twitch's API reference, including chat, moderation, EventSub management, conduits, channel points, clips/videos, schedules, subscriptions, ads, analytics, Bits, Drops entitlements, extensions, Guest Star, tags, teams, users, and whispers.
+TwitchKit includes typed helpers for the public Helix families in Twitch's API reference, including chat, moderation, EventSub management, conduits, channel points, clips/videos, schedules, subscriptions, ads, analytics, Bits, Drops entitlements, extensions, Guest Star, teams, users, and whispers.

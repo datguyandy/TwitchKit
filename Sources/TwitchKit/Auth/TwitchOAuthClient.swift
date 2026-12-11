@@ -23,7 +23,7 @@ import Security
 /// so no Twitch cookies are shared with Safari, and use an HTTPS callback
 /// (iOS 17.4+/macOS 14.4+) rather than a custom URL scheme another app could
 /// claim. Always send a fresh ``makeState()`` and check it with
-/// ``parseCallback(_:expectedState:)``:
+/// ``parseCallback(_:expectedState:expectedRedirectURI:)``:
 ///
 /// ```swift
 /// let state = TwitchOAuthClient.makeState()
@@ -53,7 +53,7 @@ public struct TwitchOAuthClient: Sendable {
     /// The client ID tokens are requested for.
     public let clientID: String
     private let clientSecret: String?
-    private let redirectURI: String
+    let redirectURI: String
     private let httpClient: any HTTPClient
 
     /// Redirect URI used when one is not supplied.
@@ -80,7 +80,7 @@ public struct TwitchOAuthClient: Sendable {
     /// - Parameters:
     ///   - scopes: The scopes to request. Request only what the app uses.
     ///   - state: The CSRF token Twitch echoes back. Pass a fresh
-    ///     ``makeState()`` and check it with ``parseCallback(_:expectedState:)``.
+    ///     ``makeState()`` and check it with ``parseCallback(_:expectedState:expectedRedirectURI:)``.
     ///     When `nil`, a random state is generated and included anyway; read it
     ///     back from the URL's `state` query item if you need to check it.
     ///   - forceVerify: Whether Twitch re-prompts the user even if they already
@@ -111,7 +111,7 @@ public struct TwitchOAuthClient: Sendable {
     /// - Parameters:
     ///   - scopes: The scopes to request. Request only what the app uses.
     ///   - state: The CSRF token Twitch echoes back. Pass a fresh
-    ///     ``makeState()`` and check it with ``parseCallback(_:expectedState:)``.
+    ///     ``makeState()`` and check it with ``parseCallback(_:expectedState:expectedRedirectURI:)``.
     ///     When `nil`, a random state is generated and included anyway.
     ///   - forceVerify: Whether Twitch re-prompts the user even if they already
     ///     authorized these scopes.
@@ -254,7 +254,11 @@ public struct TwitchOAuthClient: Sendable {
         guard http.statusCode == 200 else {
             throw oauthError(from: data, status: http.statusCode, fallbackMessage: "Device code request failed")
         }
-        return try JSONDecoder.twitch().decode(DeviceCodeAuthorization.self, from: data)
+        do {
+            return try JSONDecoder.twitch().decode(DeviceCodeAuthorization.self, from: data)
+        } catch {
+            throw HelixError.decodingFailed(error.localizedDescription)
+        }
     }
 
     /// Starts Twitch's device code flow with raw scope strings.
@@ -303,10 +307,18 @@ public struct TwitchOAuthClient: Sendable {
             do {
                 return try await exchangeDeviceCode(deviceCode: deviceCode, scopes: scopes)
             } catch HelixError.oauth(let error) where error.isAuthorizationPending {
-                try await Task.sleep(for: .seconds(pollingInterval))
+                let remaining = deadline - clock.now
+                guard remaining > .zero else {
+                    throw HelixError.deviceCodeRejected(TwitchOAuthError(error: "expired_token", message: "Device code expired"))
+                }
+                try await Task.sleep(for: min(.seconds(pollingInterval), remaining))
             } catch HelixError.oauth(let error) where error.isSlowDown {
                 pollingInterval += 5
-                try await Task.sleep(for: .seconds(pollingInterval))
+                let remaining = deadline - clock.now
+                guard remaining > .zero else {
+                    throw HelixError.deviceCodeRejected(TwitchOAuthError(error: "expired_token", message: "Device code expired"))
+                }
+                try await Task.sleep(for: min(.seconds(pollingInterval), remaining))
             }
         }
     }
@@ -411,8 +423,13 @@ public struct TwitchOAuthClient: Sendable {
         return info
     }
 
-    /// Returns whether the access token is valid according to Twitch.
-    /// ``validate(_:)`` also returns the token's user, scopes and expiry.
+    /// Returns whether the access token is valid according to Twitch,
+    /// **without** checking which client ID it was issued to.
+    ///
+    /// Prefer ``validateOwnToken(_:)`` whenever the token came from an
+    /// untrusted source (such as a browser redirect) so tokens issued to
+    /// another app are rejected. ``validate(_:)`` also returns the token's
+    /// user, scopes, client ID and expiry.
     public func validateAccessToken(_ accessToken: String) async throws -> Bool {
         try await validationResponse(for: accessToken) != nil
     }
@@ -488,7 +505,11 @@ public struct TwitchOAuthClient: Sendable {
         guard http.statusCode == 200 else {
             throw oauthError(from: data, status: http.statusCode, fallbackMessage: "OAuth token request failed")
         }
-        return try JSONDecoder.twitch().decode(OAuthToken.self, from: data)
+        do {
+            return try JSONDecoder.twitch().decode(OAuthToken.self, from: data)
+        } catch {
+            throw HelixError.decodingFailed(error.localizedDescription)
+        }
     }
 
     /// Mirrors `HelixClient`: transport failures surface as
@@ -557,7 +578,7 @@ extension TwitchOAuthClient {
     /// base64url-encoded without padding.
     ///
     /// Generate one per authorization request, keep it until the redirect
-    /// arrives, and check it with ``parseCallback(_:expectedState:)``. It
+    /// arrives, and check it with ``parseCallback(_:expectedState:expectedRedirectURI:)``. It
     /// works as an OIDC `nonce` too.
     public static func makeState() -> String {
         var bytes = [UInt8](repeating: 0, count: 32)
@@ -578,22 +599,68 @@ extension TwitchOAuthClient {
     /// Parses the redirect Twitch sends after an implicit-grant or
     /// authorization-code request, after checking its `state`.
     ///
-    /// Reads parameters from both the query (authorization code, errors) and
-    /// the fragment (implicit grant tokens). The `state` is compared with
-    /// `expectedState` in constant time before anything else is read.
+    /// Keeps query and fragment parameters strictly separate per RFC 6749:
+    /// implicit-grant tokens (`access_token`) are accepted only from the
+    /// fragment together with a fragment `state`, and authorization codes
+    /// (`code`) are accepted only from the query together with a query `state`.
+    /// Hybrid URLs carrying both a query `code` and a fragment `access_token`,
+    /// or URLs with duplicate parameter names, are rejected.
     ///
     /// - Parameters:
     ///   - url: The redirect URL, for example from `ASWebAuthenticationSession`.
     ///   - expectedState: The `state` you put in the authorization URL,
     ///     usually from ``makeState()``.
+    ///   - expectedRedirectURI: Optional registered redirect URI; when provided,
+    ///     scheme, host, port, and path must match before parameters are parsed.
     /// - Returns: The access token (implicit grant) or authorization code.
     /// - Throws: ``HelixError/oauthStateMismatch`` when `state` is missing or
     ///   differs (ignore the redirect); ``HelixError/oauth(_:)`` when Twitch
     ///   reports an `error` such as `access_denied`;
-    ///   ``HelixError/invalidResponse`` when the URL carries neither a token
-    ///   nor a code.
-    public static func parseCallback(_ url: URL, expectedState: String) throws -> TwitchOAuthCallback {
-        let parameters = callbackParameters(from: url)
+    ///   ``HelixError/invalidResponse`` when the URL does not match
+    ///   `expectedRedirectURI`, has duplicate or mixed parameters, or carries
+    ///   neither a token nor a code.
+    public static func parseCallback(
+        _ url: URL,
+        expectedState: String,
+        expectedRedirectURI: URL? = nil
+    ) throws -> TwitchOAuthCallback {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            throw HelixError.invalidResponse
+        }
+        if let expectedRedirectURI {
+            guard redirectURIMatches(components, expected: expectedRedirectURI) else {
+                throw HelixError.invalidResponse
+            }
+        }
+
+        let query = try parseFormParameters(components.percentEncodedQuery)
+        let fragment = try parseFormParameters(components.percentEncodedFragment)
+
+        // Reject hybrid callbacks that mix an authorization code in the query
+        // with an implicit access token in the fragment (fragment-injection CSRF).
+        let hasQueryCode = !(query["code"]?.isEmpty ?? true)
+        let hasFragmentToken = !(fragment["access_token"]?.isEmpty ?? true)
+        if hasQueryCode && hasFragmentToken {
+            throw HelixError.invalidResponse
+        }
+        // RFC 6749 §4.2.2: implicit tokens must never arrive in the query string.
+        if !(query["access_token"]?.isEmpty ?? true) {
+            throw HelixError.invalidResponse
+        }
+
+        // Select the single authoritative parameter source for this callback.
+        let parameters: [String: String]
+        let isImplicitFragment: Bool
+        if hasFragmentToken || (fragment["error"] != nil && query["error"] == nil && !hasQueryCode) {
+            parameters = fragment
+            isImplicitFragment = true
+        } else if !query.isEmpty {
+            parameters = query
+            isImplicitFragment = false
+        } else {
+            parameters = fragment
+            isImplicitFragment = true
+        }
 
         guard !expectedState.isEmpty,
               let state = parameters["state"],
@@ -610,35 +677,49 @@ extension TwitchOAuthClient {
             .split(separator: " ")
             .map { TwitchScope(String($0)) } ?? []
 
-        if let accessToken = parameters["access_token"], !accessToken.isEmpty {
+        if isImplicitFragment, let accessToken = parameters["access_token"], !accessToken.isEmpty {
             let token = OAuthToken(
                 accessToken: accessToken,
                 expiresIn: parameters["expires_in"].flatMap(Int.init),
                 scope: scopes.map(\.rawValue),
-                tokenType: parameters["token_type"]
+                tokenType: parameters["token_type"],
+                idToken: parameters["id_token"]
             )
             return .accessToken(token, idToken: parameters["id_token"])
         }
-        if let code = parameters["code"], !code.isEmpty {
+        if !isImplicitFragment, let code = parameters["code"], !code.isEmpty {
             return .authorizationCode(code, scopes: scopes)
         }
         throw HelixError.invalidResponse
     }
 
-    /// Query and fragment parameters, fragment winning on duplicates. `+`
-    /// is decoded as a space, as Twitch encodes the scope list that way.
-    private static func callbackParameters(from url: URL) -> [String: String] {
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return [:] }
+    /// Parses a single `application/x-www-form-urlencoded` query or fragment
+    /// string, decoding `+` as space and rejecting duplicate parameter names
+    /// (RFC 6749 §3.1).
+    private static func parseFormParameters(_ encoded: String?) throws -> [String: String] {
+        guard let encoded, !encoded.isEmpty else { return [:] }
+        var parser = URLComponents()
+        parser.percentEncodedQuery = encoded.replacing("+", with: "%20")
         var parameters: [String: String] = [:]
-        for encoded in [components.percentEncodedQuery, components.percentEncodedFragment] {
-            guard let encoded, !encoded.isEmpty else { continue }
-            var parser = URLComponents()
-            parser.percentEncodedQuery = encoded.replacing("+", with: "%20")
-            for item in parser.queryItems ?? [] {
-                parameters[item.name] = item.value ?? ""
+        for item in parser.queryItems ?? [] {
+            guard parameters[item.name] == nil else {
+                throw HelixError.invalidResponse
             }
+            parameters[item.name] = item.value ?? ""
         }
         return parameters
+    }
+
+    private static func redirectURIMatches(_ actual: URLComponents, expected: URL) -> Bool {
+        guard let expectedComponents = URLComponents(url: expected, resolvingAgainstBaseURL: false) else {
+            return false
+        }
+        let actualPath = actual.path.isEmpty ? "/" : actual.path
+        let expectedPath = expectedComponents.path.isEmpty ? "/" : expectedComponents.path
+        return actual.scheme?.lowercased() == expectedComponents.scheme?.lowercased()
+            && actual.host?.lowercased() == expectedComponents.host?.lowercased()
+            && actual.port == expectedComponents.port
+            && actualPath == expectedPath
     }
 
     /// Compares two strings without returning early on the first differing byte.
@@ -655,7 +736,7 @@ extension TwitchOAuthClient {
     }
 }
 
-/// What an OAuth redirect carried, from ``TwitchOAuthClient/parseCallback(_:expectedState:)``.
+/// What an OAuth redirect carried, from ``TwitchOAuthClient/parseCallback(_:expectedState:expectedRedirectURI:)``.
 ///
 /// Tokens and codes are redacted from `description`, `debugDescription` and `dump(_:)`.
 public enum TwitchOAuthCallback: Sendable, Equatable {

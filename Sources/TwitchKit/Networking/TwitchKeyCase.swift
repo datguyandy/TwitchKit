@@ -36,6 +36,17 @@ enum TwitchKeyCase {
         var index = 0
         while index < chars.count {
             let char = chars[index]
+            if char.isNumber,
+               index + 1 < chars.count,
+               chars[index + 1].isUppercase,
+               (index + 2 == chars.count || !chars[index + 2].isLowercase) {
+                // Keep scale suffixes like `url1X` / `imageURL1X` as `url_1x` / `image_url_1x`.
+                if !current.isEmpty { words.append(current) }
+                words.append("\(char)\(String(chars[index + 1]).lowercased())")
+                current = ""
+                index += 2
+                continue
+            }
             if char.isUppercase {
                 // Prefer a known acronym hump (`IDs`, `URLs`, `ID`, `URL`, `URI`).
                 if let match = ["IDs", "URLs", "ID", "URL", "URI"].first(where: { acronym in

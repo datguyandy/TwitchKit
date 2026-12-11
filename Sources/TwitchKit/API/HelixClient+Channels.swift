@@ -252,7 +252,7 @@ public struct TwitchContentClassificationLabel: Decodable, Sendable, Equatable {
 
 /// A content classification label to enable or disable on a channel.
 ///
-/// Used with `updateChannelInfo(contentClassificationLabels:)`.
+/// Used with ``ChannelInfoUpdate`` and ``HelixClient/updateChannelInfo(broadcasterID:with:)``.
 public struct ContentClassificationLabel: Sendable {
     /// The label ID (e.g., `"Gambling"`, `"SexualThemes"`).
     public let id: String

@@ -63,10 +63,13 @@ extension HelixClient {
         after cursor: String? = nil
     ) async throws -> ExtensionLiveChannelsPage {
         var queryItems = [URLQueryItem(name: "extension_id", value: extensionID)]
-        HelixQuery.append(HelixQuery.item("first", first.map(String.init)), to: &queryItems)
-        HelixQuery.append(HelixQuery.item("after", cursor), to: &queryItems)
+        try HelixQuery.appendPagination(to: &queryItems, first: first, after: cursor)
         let data = try await requestRawData(endpoint: "extensions/live", queryItems: queryItems)
-        return try JSONDecoder.twitch().decode(ExtensionLiveChannelsPage.self, from: data)
+        do {
+            return try JSONDecoder.twitch().decode(ExtensionLiveChannelsPage.self, from: data)
+        } catch {
+            throw HelixError.decodingFailed(error.localizedDescription)
+        }
     }
 
     /// Gets an extension's shared JWT secrets.
@@ -95,8 +98,8 @@ extension HelixClient {
         try await requestNoContent(
             endpoint: "extensions/chat",
             method: "POST",
+            queryItems: [URLQueryItem(name: "broadcaster_id", value: broadcasterID)],
             body: try JSONEncoder.twitch().encode(ExtensionChatMessageRequest(
-                broadcasterID: broadcasterID,
                 text: text,
                 extensionID: extensionID,
                 extensionVersion: extensionVersion
@@ -155,7 +158,6 @@ private struct ExtensionRequiredConfigurationRequest: Encodable {
 }
 
 private struct ExtensionChatMessageRequest: Encodable {
-    let broadcasterID: String
     let text: String
     let extensionID: String
     let extensionVersion: String
@@ -211,11 +213,12 @@ public struct ExtensionConfigurationUpdate: Encodable, Sendable, Equatable {
 
 public struct ExtensionPubSubMessage: Encodable, Sendable, Equatable {
     public let target: [String]
-    public let broadcasterID: String
+    /// Required when `isGlobalBroadcast` is `false` or `nil`; must be `nil` when `isGlobalBroadcast` is `true`.
+    public let broadcasterID: String?
     public let isGlobalBroadcast: Bool?
     public let message: String
 
-    public init(target: [String], broadcasterID: String, isGlobalBroadcast: Bool? = nil, message: String) {
+    public init(target: [String], broadcasterID: String? = nil, isGlobalBroadcast: Bool? = nil, message: String) {
         self.target = target
         self.broadcasterID = broadcasterID
         self.isGlobalBroadcast = isGlobalBroadcast
@@ -316,6 +319,27 @@ public struct ExtensionSecret: Decodable, Sendable, Equatable {
         self.content = content
         self.activeAt = activeAt
         self.expiresAt = expiresAt
+    }
+}
+
+/// The shared JWT signing secret never appears in `description`, `debugDescription` or `dump(_:)` output.
+extension ExtensionSecret: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String {
+        "ExtensionSecret(content: \(redactedPlaceholder), activeAt: \(activeAt), expiresAt: \(expiresAt))"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(
+            self,
+            children: [
+                "content": redactedPlaceholder,
+                "activeAt": activeAt,
+                "expiresAt": expiresAt,
+            ],
+            displayStyle: .struct
+        )
     }
 }
 

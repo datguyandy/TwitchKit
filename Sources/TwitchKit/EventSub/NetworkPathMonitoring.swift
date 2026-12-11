@@ -4,7 +4,7 @@ import Network
 /// Binary network-reachability signal. We only care whether a usable path
 /// exists — not the interface type (Wi-Fi vs cellular is irrelevant to EventSub
 /// reconnect; we never proactively drop a live socket on an interface change).
-public enum NetworkPathStatus: Sendable {
+public enum NetworkPathStatus: Sendable, Equatable, Hashable {
     case satisfied
     case unsatisfied
 }
@@ -39,7 +39,14 @@ public final class NWPathNetworkMonitor: NetworkPathMonitoring, @unchecked Senda
     private var isCancelled = false
 
     public init() {
-        (stream, continuation) = AsyncStream.makeStream(of: NetworkPathStatus.self)
+        (stream, continuation) = AsyncStream.makeStream(
+            of: NetworkPathStatus.self,
+            bufferingPolicy: .bufferingNewest(1)
+        )
+    }
+
+    deinit {
+        cancel()
     }
 
     public var pathUpdates: AsyncStream<NetworkPathStatus> {
@@ -50,7 +57,10 @@ public final class NWPathNetworkMonitor: NetworkPathMonitoring, @unchecked Senda
         withLock {
             guard monitor == nil else { return }
             if isCancelled {
-                (stream, continuation) = AsyncStream.makeStream(of: NetworkPathStatus.self)
+                (stream, continuation) = AsyncStream.makeStream(
+                    of: NetworkPathStatus.self,
+                    bufferingPolicy: .bufferingNewest(1)
+                )
                 isCancelled = false
             }
             let monitor = NWPathMonitor()

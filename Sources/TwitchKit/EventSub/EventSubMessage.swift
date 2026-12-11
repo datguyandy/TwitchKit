@@ -262,7 +262,7 @@ public enum EventSubEvent: Sendable {
         case "conduit.shard.disabled":
             return decodeKnownEvent(type: type, payload: data, decoder: decoder, as: EventSubConduitShardDisabled.self, map: Self.conduitShardDisabled)
         case "drop.entitlement.grant":
-            return decodeKnownEvent(type: type, payload: data, decoder: decoder, as: EventSubDropEntitlementGrant.self, map: Self.dropEntitlementGrant)
+            return decodeDropEntitlementGrantPayload(data, decoder: decoder)
         case "extension.bits_transaction.create":
             return decodeKnownEvent(type: type, payload: data, decoder: decoder, as: EventSubExtensionBitsTransaction.self, map: Self.extensionBitsTransactionCreate)
         case "user.authorization.grant":
@@ -436,7 +436,7 @@ public enum EventSubEvent: Sendable {
         case "conduit.shard.disabled":
             return decodeNotificationEvent(type: type, envelope: data, shape: shape, decoder: decoder, as: EventSubConduitShardDisabled.self, map: Self.conduitShardDisabled)
         case "drop.entitlement.grant":
-            return decodeNotificationEvent(type: type, envelope: data, shape: shape, decoder: decoder, as: EventSubDropEntitlementGrant.self, map: Self.dropEntitlementGrant)
+            return decodeDropEntitlementGrantNotification(envelope: data, shape: shape, decoder: decoder)
         case "extension.bits_transaction.create":
             return decodeNotificationEvent(type: type, envelope: data, shape: shape, decoder: decoder, as: EventSubExtensionBitsTransaction.self, map: Self.extensionBitsTransactionCreate)
         case "user.authorization.grant":
@@ -459,6 +459,73 @@ public enum EventSubEvent: Sendable {
         case webSocket
         /// `event`, at the top level of a webhook request body.
         case webhook
+    }
+
+    private static func decodeDropEntitlementGrantPayload(_ data: Data, decoder: JSONDecoder) -> Self {
+        if let single = try? decoder.decode(EventSubDropEntitlementGrant.self, from: data) {
+            return .dropEntitlementGrant(single)
+        }
+        if let batch = try? decoder.decode([EventSubDropEntitlementGrant].self, from: data) {
+            return .dropEntitlementGrant(mergeDropEntitlementBatch(batch))
+        }
+        return decodeKnownEvent(
+            type: "drop.entitlement.grant",
+            payload: data,
+            decoder: decoder,
+            as: EventSubDropEntitlementGrant.self,
+            map: Self.dropEntitlementGrant
+        )
+    }
+
+    private static func decodeDropEntitlementGrantNotification(
+        envelope data: Data,
+        shape: NotificationShape,
+        decoder: JSONDecoder
+    ) -> Self {
+        do {
+            switch shape {
+            case .webSocket:
+                let decoded = try decoder.decode(EventSubFlexibleNotificationEnvelope<EventSubDropEntitlementGrant>.self, from: data)
+                if let single = decoded.payload.event {
+                    return .dropEntitlementGrant(single)
+                }
+                if let batch = decoded.payload.events {
+                    return .dropEntitlementGrant(mergeDropEntitlementBatch(batch))
+                }
+            case .webhook:
+                let decoded = try decoder.decode(EventSubFlexibleWebhookNotificationBody<EventSubDropEntitlementGrant>.self, from: data)
+                if let single = decoded.event {
+                    return .dropEntitlementGrant(single)
+                }
+                if let batch = decoded.events {
+                    return .dropEntitlementGrant(mergeDropEntitlementBatch(batch))
+                }
+            }
+            return fallbackEvent(type: "drop.entitlement.grant", payload: rawEventPayload(from: data, shape: shape) ?? data)
+        } catch {
+            eventSubMessageLogger.error(
+                "EventSub: failed to decode notification drop.entitlement.grant: \(eventSubDecodingErrorDescription(error), privacy: .private)"
+            )
+            return fallbackEvent(type: "drop.entitlement.grant", payload: rawEventPayload(from: data, shape: shape) ?? data)
+        }
+    }
+
+    private static func mergeDropEntitlementBatch(_ batch: [EventSubDropEntitlementGrant]) -> EventSubDropEntitlementGrant {
+        let entitlements = batch.flatMap { $0.data ?? [] }
+        let grants = batch.flatMap { item -> [EventSubDropEntitlementGrant.Grant] in
+            if let existing = item.grants, !existing.isEmpty {
+                return existing
+            }
+            if let itemData = item.data, !itemData.isEmpty {
+                return itemData.map { EventSubDropEntitlementGrant.Grant(id: item.id, data: $0) }
+            }
+            return [EventSubDropEntitlementGrant.Grant(id: item.id, data: nil)]
+        }
+        return EventSubDropEntitlementGrant(
+            id: batch.first?.id,
+            data: entitlements.isEmpty ? nil : entitlements,
+            grants: grants.isEmpty ? nil : grants
+        )
     }
 
     private static func decodeKnownEvent<T: Decodable>(
@@ -563,6 +630,20 @@ private struct EventSubNotificationEnvelope<Event: Decodable>: Decodable {
 
 private struct EventSubWebhookNotificationBody<Event: Decodable>: Decodable {
     let event: Event
+}
+
+private struct EventSubFlexibleNotificationEnvelope<Event: Decodable>: Decodable {
+    let payload: Payload
+
+    struct Payload: Decodable {
+        let event: Event?
+        let events: [Event]?
+    }
+}
+
+private struct EventSubFlexibleWebhookNotificationBody<Event: Decodable>: Decodable {
+    let event: Event?
+    let events: [Event]?
 }
 
 /// Raw WebSocket message envelope from Twitch EventSub.

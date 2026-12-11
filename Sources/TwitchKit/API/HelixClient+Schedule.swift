@@ -1,4 +1,16 @@
 import Foundation
+import os
+
+private let scheduleLogger = Logger(subsystem: "com.twitchkit", category: "schedule")
+
+func parseDeprecatedScheduleDuration(_ raw: String?) -> Int? {
+    guard let raw, !raw.isEmpty else { return nil }
+    guard let minutes = Int(raw) else {
+        scheduleLogger.warning("Ignoring non-numeric schedule segment duration string; pass an Int (minutes, 30...1380)")
+        return nil
+    }
+    return minutes
+}
 
 extension HelixClient {
     /// Gets one page of a broadcaster's stream schedule.
@@ -26,7 +38,7 @@ extension HelixClient {
         HelixQuery.append(HelixQuery.item("utc_offset", utcOffset), to: &queryItems)
         try HelixQuery.appendPagination(to: &queryItems, first: first, after: cursor, validRange: 1...25)
 
-        let data = try await requestRawData(
+        let (data, metadata) = try await requestRawDataWithMetadata(
             endpoint: "schedule",
             queryItems: queryItems
         )
@@ -34,7 +46,7 @@ extension HelixClient {
         return ChannelStreamSchedulePage(
             schedule: envelope.data,
             pagination: envelope.pagination,
-            metadata: nil
+            metadata: metadata
         )
     }
 
@@ -48,7 +60,10 @@ extension HelixClient {
             endpoint: "schedule/icalendar",
             queryItems: [URLQueryItem(name: "broadcaster_id", value: broadcasterID)]
         )
-        return String(data: data, encoding: .utf8) ?? ""
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw HelixError.decodingFailed("Invalid UTF-8 iCalendar response")
+        }
+        return text
     }
 
     /// Updates a broadcaster's stream schedule settings.
@@ -172,6 +187,17 @@ public struct ChannelStreamSchedulePage: Sendable, Equatable {
     public let pagination: Pagination?
     public let metadata: HelixResponseMetadata?
 
+    /// Creates a schedule page directly, for example in tests or SwiftUI previews.
+    public init(
+        schedule: ChannelStreamSchedule,
+        pagination: Pagination? = nil,
+        metadata: HelixResponseMetadata? = nil
+    ) {
+        self.schedule = schedule
+        self.pagination = pagination
+        self.metadata = metadata
+    }
+
     public var nextCursor: String? {
         pagination?.cursor
     }
@@ -198,12 +224,31 @@ public struct ChannelStreamSchedule: Decodable, Sendable, Equatable {
         self.broadcasterLogin = broadcasterLogin
         self.vacation = vacation
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case segments
+        case broadcasterID
+        case broadcasterName
+        case broadcasterLogin
+        case vacation
+    }
+
+    /// Twitch sends `"segments": null` when a broadcaster has no upcoming segments.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        segments = try container.decodeIfPresent([ChannelStreamScheduleSegment].self, forKey: .segments) ?? []
+        broadcasterID = try container.decode(String.self, forKey: .broadcasterID)
+        broadcasterName = try container.decode(String.self, forKey: .broadcasterName)
+        broadcasterLogin = try container.decode(String.self, forKey: .broadcasterLogin)
+        vacation = try container.decodeIfPresent(ChannelStreamScheduleVacation.self, forKey: .vacation)
+    }
 }
 
 public struct ChannelStreamScheduleSegment: Decodable, Sendable, Equatable {
     public let id: String
     public let startTime: Date
-    public let endTime: Date
+    /// End time of the scheduled broadcast, or `nil` when the segment has no specified duration.
+    public let endTime: Date?
     public let title: String
     public let canceledUntil: Date?
     public let category: Category?
@@ -213,7 +258,7 @@ public struct ChannelStreamScheduleSegment: Decodable, Sendable, Equatable {
     public init(
         id: String,
         startTime: Date,
-        endTime: Date,
+        endTime: Date? = nil,
         title: String,
         canceledUntil: Date? = nil,
         category: Category? = nil,
@@ -226,6 +271,27 @@ public struct ChannelStreamScheduleSegment: Decodable, Sendable, Equatable {
         self.canceledUntil = canceledUntil
         self.category = category
         self.isRecurring = isRecurring
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case startTime
+        case endTime
+        case title
+        case canceledUntil
+        case category
+        case isRecurring
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        startTime = try container.decode(Date.self, forKey: .startTime)
+        endTime = try container.decodeFlexibleDateIfPresent(forKey: .endTime)
+        title = try container.decode(String.self, forKey: .title)
+        canceledUntil = try container.decodeFlexibleDateIfPresent(forKey: .canceledUntil)
+        category = try container.decodeIfPresent(Category.self, forKey: .category)
+        isRecurring = try container.decode(Bool.self, forKey: .isRecurring)
     }
 
     public struct Category: Decodable, Sendable, Equatable {
@@ -280,7 +346,8 @@ public struct ChannelStreamScheduleSegmentCreate: Encodable, Sendable, Equatable
     public let startTime: Date
     public let timezone: String
     public let isRecurring: Bool
-    public let duration: String?
+    /// Scheduled length in minutes (`30...1380`).
+    public let duration: Int?
     public let categoryID: String?
     public let title: String?
 
@@ -288,7 +355,7 @@ public struct ChannelStreamScheduleSegmentCreate: Encodable, Sendable, Equatable
         startTime: Date,
         timezone: String,
         isRecurring: Bool,
-        duration: String? = nil,
+        duration: Int? = nil,
         categoryID: String? = nil,
         title: String? = nil
     ) {
@@ -299,11 +366,31 @@ public struct ChannelStreamScheduleSegmentCreate: Encodable, Sendable, Equatable
         self.categoryID = categoryID
         self.title = title
     }
+
+    @available(*, deprecated, message: "Pass duration as an Int (minutes, 30...1380).")
+    public init(
+        startTime: Date,
+        timezone: String,
+        isRecurring: Bool,
+        duration: String?,
+        categoryID: String? = nil,
+        title: String? = nil
+    ) {
+        self.init(
+            startTime: startTime,
+            timezone: timezone,
+            isRecurring: isRecurring,
+            duration: parseDeprecatedScheduleDuration(duration),
+            categoryID: categoryID,
+            title: title
+        )
+    }
 }
 
 public struct ChannelStreamScheduleSegmentUpdate: Encodable, Sendable, Equatable {
     public let startTime: Date?
-    public let duration: String?
+    /// Scheduled length in minutes (`30...1380`).
+    public let duration: Int?
     public let categoryID: String?
     public let title: String?
     public let isCanceled: Bool?
@@ -311,7 +398,7 @@ public struct ChannelStreamScheduleSegmentUpdate: Encodable, Sendable, Equatable
 
     public init(
         startTime: Date? = nil,
-        duration: String? = nil,
+        duration: Int? = nil,
         categoryID: String? = nil,
         title: String? = nil,
         isCanceled: Bool? = nil,
@@ -323,5 +410,24 @@ public struct ChannelStreamScheduleSegmentUpdate: Encodable, Sendable, Equatable
         self.title = title
         self.isCanceled = isCanceled
         self.timezone = timezone
+    }
+
+    @available(*, deprecated, message: "Pass duration as an Int (minutes, 30...1380).")
+    public init(
+        startTime: Date? = nil,
+        duration: String?,
+        categoryID: String? = nil,
+        title: String? = nil,
+        isCanceled: Bool? = nil,
+        timezone: String? = nil
+    ) {
+        self.init(
+            startTime: startTime,
+            duration: parseDeprecatedScheduleDuration(duration),
+            categoryID: categoryID,
+            title: title,
+            isCanceled: isCanceled,
+            timezone: timezone
+        )
     }
 }

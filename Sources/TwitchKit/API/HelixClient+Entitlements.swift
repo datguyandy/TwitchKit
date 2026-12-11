@@ -14,7 +14,7 @@ extension HelixClient {
         HelixQuery.append(HelixQuery.item("user_id", userID), to: &queryItems)
         HelixQuery.append(HelixQuery.item("game_id", gameID), to: &queryItems)
         HelixQuery.append(HelixQuery.item("fulfillment_status", fulfillmentStatus?.rawValue), to: &queryItems)
-        try HelixQuery.appendPagination(to: &queryItems, first: first, after: cursor)
+        try HelixQuery.appendPagination(to: &queryItems, first: first, after: cursor, validRange: 1...1_000)
 
         let response: HelixResponse<DropsEntitlement> = try await request(
             endpoint: "entitlements/drops",
@@ -30,7 +30,7 @@ extension HelixClient {
     ///   - userID: Optional user ID filter.
     ///   - gameID: Optional game ID filter.
     ///   - fulfillmentStatus: Optional fulfillment status filter.
-    ///   - pageSize: Optional page size. Twitch currently allows up to 100.
+    ///   - pageSize: Optional page size. Twitch currently allows up to 1,000.
     /// - Returns: A lazy async sequence that requests the next page as needed.
     /// - SeeAlso: [Get Drops Entitlements](https://dev.twitch.tv/docs/api/reference/#get-drops-entitlements)
     public func dropsEntitlements(

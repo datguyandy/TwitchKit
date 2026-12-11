@@ -58,7 +58,7 @@ extension HelixClient {
             endpoint: "chat/emotes/set",
             queryItems: HelixQuery.items("emote_set_id", values: ids)
         )
-        return response.data
+        return response.data.applyingFallbackTemplate(response.template)
     }
 
     /// Gets one page of emotes available to a user.
@@ -72,7 +72,12 @@ extension HelixClient {
         HelixQuery.append(HelixQuery.item("after", cursor), to: &queryItems)
 
         let response: HelixResponse<TwitchEmote> = try await request(endpoint: "chat/emotes/user", queryItems: queryItems)
-        return response.page
+        return HelixPage(
+            data: response.data.applyingFallbackTemplate(response.template),
+            pagination: response.pagination,
+            total: response.total,
+            metadata: response.metadata
+        )
     }
 
     /// Returns an async sequence of emotes available to a user.

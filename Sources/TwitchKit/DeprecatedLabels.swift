@@ -14,7 +14,7 @@ extension HelixClient {
         return try await fetchChannelsInfo(broadcasterIDs: broadcasterIds)
     }
 
-    @available(*, deprecated, renamed: "fetchChannelInfo(broadcasterID:)")
+    @available(*, deprecated, renamed: "fetchChannelInfo(broadcasterID:)", message: "fetchChannelInfo(broadcasterID:) returns TwitchChannel? instead of throwing HelixError.notFound when the channel does not exist.")
     public func fetchChannelInfo(
         forBroadcasterID broadcasterId: String
     ) async throws -> TwitchChannel {
@@ -301,11 +301,23 @@ extension ChannelStreamScheduleSegmentCreate {
         startTime: Date,
         timezone: String,
         isRecurring: Bool,
-        duration: String? = nil,
+        duration: Int? = nil,
         categoryId: String?,
         title: String? = nil
     ) {
         self.init(startTime: startTime, timezone: timezone, isRecurring: isRecurring, duration: duration, categoryID: categoryId, title: title)
+    }
+
+    @available(*, deprecated, renamed: "init(startTime:timezone:isRecurring:duration:categoryID:title:)")
+    public init(
+        startTime: Date,
+        timezone: String,
+        isRecurring: Bool,
+        duration: String?,
+        categoryId: String?,
+        title: String? = nil
+    ) {
+        self.init(startTime: startTime, timezone: timezone, isRecurring: isRecurring, duration: parseDeprecatedScheduleDuration(duration), categoryID: categoryId, title: title)
     }
 }
 
@@ -313,13 +325,25 @@ extension ChannelStreamScheduleSegmentUpdate {
     @available(*, deprecated, renamed: "init(startTime:duration:categoryID:title:isCanceled:timezone:)")
     public init(
         startTime: Date? = nil,
-        duration: String? = nil,
+        duration: Int? = nil,
         categoryId: String?,
         title: String? = nil,
         isCanceled: Bool? = nil,
         timezone: String? = nil
     ) {
         self.init(startTime: startTime, duration: duration, categoryID: categoryId, title: title, isCanceled: isCanceled, timezone: timezone)
+    }
+
+    @available(*, deprecated, renamed: "init(startTime:duration:categoryID:title:isCanceled:timezone:)")
+    public init(
+        startTime: Date? = nil,
+        duration: String?,
+        categoryId: String?,
+        title: String? = nil,
+        isCanceled: Bool? = nil,
+        timezone: String? = nil
+    ) {
+        self.init(startTime: startTime, duration: parseDeprecatedScheduleDuration(duration), categoryID: categoryId, title: title, isCanceled: isCanceled, timezone: timezone)
     }
 }
 

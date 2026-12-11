@@ -140,22 +140,12 @@ struct TwitchKitSmokeTestCLI {
             throw SmokeTestError.cleanupNotEnabled
         }
 
-        var subscriptions: [EventSubSubscriptionRecord] = []
-        for try await subscription in context.client.api.eventSubSubscriptions() {
-            subscriptions.append(subscription)
-        }
-
-        guard !subscriptions.isEmpty else {
+        let deletedCount = try await context.client.api.deleteAllEventSubSubscriptions()
+        if deletedCount == 0 {
             print("No EventSub subscriptions to delete.")
-            return
+        } else {
+            print("EventSub cleanup complete. Deleted \(deletedCount) subscription(s).")
         }
-
-        print("Deleting \(subscriptions.count) EventSub subscription(s)...")
-        for subscription in subscriptions {
-            try await context.client.api.deleteEventSubSubscription(id: subscription.id)
-            print("Deleted: \(subscription.id) \(subscription.type) [\(subscription.status.rawValue)]")
-        }
-        print("EventSub cleanup complete. Deleted \(subscriptions.count) subscription(s).")
     }
 
     private static func sendChatMessage(_ context: SmokeContext) async throws {
@@ -240,7 +230,7 @@ struct TwitchKitSmokeTestCLI {
         case .chatMessageDelete(let event):
             "chat message deleted: \(event.messageID)"
         case .chatNotification(let notification):
-            "chat notification: \(notification.noticeType)"
+            "chat notification: \(notification.noticeType.rawValue)"
         case .chatUserMessageHold(let event):
             "chat message held: \(event.messageID)"
         case .chatUserMessageUpdate(let event):

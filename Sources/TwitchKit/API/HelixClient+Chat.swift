@@ -10,7 +10,7 @@ extension HelixClient {
     /// - SeeAlso: [Get Global Emotes](https://dev.twitch.tv/docs/api/reference/#get-global-emotes)
     public func fetchGlobalEmotes() async throws -> [TwitchEmote] {
         let response: HelixResponse<TwitchEmote> = try await request(endpoint: "chat/emotes/global")
-        return response.data
+        return response.data.applyingFallbackTemplate(response.template)
     }
 
     /// Gets the broadcaster's custom emotes (subscriber, Bits tier, follower emotes).
@@ -26,7 +26,7 @@ extension HelixClient {
             endpoint: "chat/emotes",
             queryItems: [URLQueryItem(name: "broadcaster_id", value: broadcasterID)]
         )
-        return response.data
+        return response.data.applyingFallbackTemplate(response.template)
     }
 
     /// Gets Twitch's global chat badges (e.g., staff, turbo, premium).
@@ -115,7 +115,7 @@ private struct SendChatMessageRequest: Encodable {
 /// Response from the Send Chat Message endpoint.
 ///
 /// Indicates whether the message was successfully sent or dropped.
-public struct SendChatMessageResponse: Decodable, Sendable {
+public struct SendChatMessageResponse: Decodable, Sendable, Equatable {
     /// The ID of the sent message (empty string if not sent).
     public let messageID: String
 
@@ -137,7 +137,7 @@ public struct SendChatMessageResponse: Decodable, Sendable {
     }
 
     /// Details about why a chat message was not sent.
-    public struct DropReason: Decodable, Sendable {
+    public struct DropReason: Decodable, Sendable, Equatable {
         /// Machine-readable error code (e.g., `"automod_held"`, `"msg_banned"`, `"msg_ratelimit"`).
         public let code: String
 

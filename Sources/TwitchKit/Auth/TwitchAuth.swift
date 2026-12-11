@@ -223,6 +223,10 @@ public struct OAuthToken: Codable, Sendable, Equatable {
     public let expiresIn: Int?
     public let scope: [String]?
     public let tokenType: String?
+    /// The OpenID Connect ID token JWT, when returned by an OIDC authorization
+    /// code exchange. TwitchKit does not verify this JWT; verify its signature
+    /// (JWKS), `iss`, `aud`, `exp`, and `nonce` before trusting its claims.
+    public let idToken: String?
 
     /// When the token was obtained, stamped locally by TwitchKit when the
     /// token is stored. Twitch's OAuth responses carry no such field, so a
@@ -235,6 +239,7 @@ public struct OAuthToken: Codable, Sendable, Equatable {
         expiresIn: Int? = nil,
         scope: [String]? = nil,
         tokenType: String? = nil,
+        idToken: String? = nil,
         obtainedAt: Date? = nil
     ) {
         self.accessToken = accessToken
@@ -242,6 +247,7 @@ public struct OAuthToken: Codable, Sendable, Equatable {
         self.expiresIn = expiresIn
         self.scope = scope
         self.tokenType = tokenType
+        self.idToken = idToken
         self.obtainedAt = obtainedAt
     }
 
@@ -274,9 +280,10 @@ let redactedPlaceholder = "<redacted>"
 extension OAuthToken: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var description: String {
         let refresh = refreshToken == nil ? "nil" : redactedPlaceholder
+        let idTok = idToken == nil ? "nil" : redactedPlaceholder
         let scopes = scope.map { "\($0)" } ?? "nil"
         let expires = expiresIn.map(String.init) ?? "nil"
-        return "OAuthToken(accessToken: \(redactedPlaceholder), refreshToken: \(refresh), expiresIn: \(expires), scope: \(scopes), tokenType: \(tokenType ?? "nil"))"
+        return "OAuthToken(accessToken: \(redactedPlaceholder), refreshToken: \(refresh), idToken: \(idTok), expiresIn: \(expires), scope: \(scopes), tokenType: \(tokenType ?? "nil"))"
     }
 
     public var debugDescription: String { description }
@@ -287,6 +294,7 @@ extension OAuthToken: CustomStringConvertible, CustomDebugStringConvertible, Cus
             children: [
                 "accessToken": redactedPlaceholder,
                 "refreshToken": refreshToken == nil ? "nil" : redactedPlaceholder,
+                "idToken": idToken == nil ? "nil" : redactedPlaceholder,
                 "expiresIn": expiresIn as Any,
                 "scope": scope as Any,
                 "tokenType": tokenType as Any,
@@ -369,7 +377,7 @@ extension DeviceCodeAuthorization: CustomStringConvertible, CustomDebugStringCon
 /// (`prefersEphemeralWebBrowserSession = true`, and an HTTPS callback via
 /// `.https(host:path:)` on iOS 17.4+/macOS 14.4+), send a fresh
 /// ``TwitchOAuthClient/makeState()``, and hand the redirect to
-/// ``authenticate(withCallbackURL:expectedState:)``. See ``TwitchOAuthClient``
+/// ``authenticate(withCallbackURL:expectedState:expectedRedirectURI:)``. See ``TwitchOAuthClient``
 /// for a full example. OIDC `id_token`s are not verified by TwitchKit;
 /// verify the signature (JWKS), `iss`, `aud`, `exp` and `nonce` yourself.
 public actor TwitchAuth: TwitchAccessTokenProvider {
@@ -405,6 +413,7 @@ public actor TwitchAuth: TwitchAccessTokenProvider {
         clientSecret: String? = nil,
         redirectURI: String = TwitchAuth.redirectURI,
         tokenNamespace: String? = nil,
+        keychainAccessGroup: String? = nil,
         httpClient: any HTTPClient = URLSessionHTTPClient()
     ) {
         let oauthClient = TwitchOAuthClient(
@@ -416,7 +425,7 @@ public actor TwitchAuth: TwitchAccessTokenProvider {
         self.oauthClient = oauthClient
         self.tokenProvider = TwitchTokenProvider(
             oauthClient: oauthClient,
-            tokenStore: KeychainTokenStore(clientID: clientID, namespace: tokenNamespace)
+            tokenStore: KeychainTokenStore(clientID: clientID, namespace: tokenNamespace, accessGroup: keychainAccessGroup)
         )
     }
 
@@ -525,8 +534,10 @@ public actor TwitchAuth: TwitchAccessTokenProvider {
         oauthClient.oidcAuthorizationCodeURL(rawScopes: rawScopes, claims: claims, state: state, nonce: nonce, forceVerify: forceVerify)
     }
 
-    /// Handles an OAuth redirect: checks its `state`, then stores the
-    /// implicit-grant token or exchanges the authorization code.
+    /// Handles an OAuth redirect: checks its `state` (and redirect URI when
+    /// `expectedRedirectURI` is given or a non-default `redirectURI` was
+    /// configured on `oauthClient`), then stores the implicit-grant token or
+    /// exchanges the authorization code.
     ///
     /// An implicit-grant token is validated with Twitch, and rejected unless
     /// it was issued to this app's client ID, before it's stored.
@@ -536,13 +547,41 @@ public actor TwitchAuth: TwitchAccessTokenProvider {
     ///   ``HelixError/tokenClientMismatch(expected:actual:)`` for a token
     ///   issued to another app, or ``HelixError/unauthorized(_:)`` when
     ///   Twitch rejects the token.
-    public func authenticate(withCallbackURL url: URL, expectedState: String) async throws {
-        switch try TwitchOAuthClient.parseCallback(url, expectedState: expectedState) {
-        case .accessToken(let token, _):
-            guard try await oauthClient.validateOwnToken(token.accessToken) != nil else {
+    public func authenticate(
+        withCallbackURL url: URL,
+        expectedState: String,
+        expectedRedirectURI: URL? = nil
+    ) async throws {
+        let resolvedRedirectURI: URL?
+        if let expectedRedirectURI {
+            resolvedRedirectURI = expectedRedirectURI
+        } else if oauthClient.redirectURI != TwitchOAuthClient.defaultRedirectURI {
+            resolvedRedirectURI = URL(string: oauthClient.redirectURI)
+        } else {
+            resolvedRedirectURI = nil
+        }
+
+        switch try TwitchOAuthClient.parseCallback(url, expectedState: expectedState, expectedRedirectURI: resolvedRedirectURI) {
+        case .accessToken(let token, let idToken):
+            guard let info = try await oauthClient.validateOwnToken(token.accessToken) else {
                 throw HelixError.unauthorized(nil)
             }
-            try await tokenProvider.setToken(token)
+            // Implicit-grant fragments don't carry `expires_in`; populate it
+            // (and scopes if omitted) from `/oauth2/validate` so `expiresAt`
+            // and `isExpired(within:)` work.
+            let expiresIn: Int? = token.expiresIn ?? (info.expiresIn > 0 ? info.expiresIn : nil)
+            let tokenScopes = token.scope?.isEmpty == false ? token.scope : nil
+            let validatedScopes = info.scopes.isEmpty ? nil : info.scopes.map(\.rawValue)
+            let enriched = OAuthToken(
+                accessToken: token.accessToken,
+                refreshToken: token.refreshToken,
+                expiresIn: expiresIn,
+                scope: tokenScopes ?? validatedScopes,
+                tokenType: token.tokenType,
+                idToken: token.idToken ?? idToken,
+                obtainedAt: token.obtainedAt ?? info.validatedAt
+            )
+            try await tokenProvider.setToken(enriched)
         case .authorizationCode(let code, _):
             try await authenticate(withAuthorizationCode: code)
         }

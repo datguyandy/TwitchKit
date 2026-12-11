@@ -129,6 +129,16 @@ public struct StreamMarker: Decodable, Sendable, Equatable {
     public let positionSeconds: Int
     public let url: String?
 
+    /// Twitch returns the highlighter link under an uppercase `"URL"` key,
+    /// which `TwitchKeyCase` leaves unchanged (no underscore).
+    enum CodingKeys: String, CodingKey {
+        case id
+        case createdAt
+        case description
+        case positionSeconds
+        case url = "URL"
+    }
+
     /// Creates a value directly, for example in tests or SwiftUI previews.
     public init(
         id: String,

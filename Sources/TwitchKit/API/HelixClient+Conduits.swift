@@ -39,15 +39,16 @@ extension HelixClient {
     }
 
     /// Gets one page of EventSub conduit shards.
+    ///
+    /// Twitch's Get Conduit Shards endpoint does not support a `first` page-size parameter.
     public func fetchConduitShardsPage(
         conduitID: String,
         status: ConduitShardStatus? = nil,
-        first: Int? = nil,
         after cursor: String? = nil
     ) async throws -> HelixPage<EventSubConduitShard> {
         var queryItems = [URLQueryItem(name: "conduit_id", value: conduitID)]
         HelixQuery.append(HelixQuery.item("status", status?.rawValue), to: &queryItems)
-        try HelixQuery.appendPagination(to: &queryItems, first: first, after: cursor)
+        HelixQuery.append(HelixQuery.item("after", cursor), to: &queryItems)
 
         let response: HelixResponse<EventSubConduitShard> = try await request(
             endpoint: "eventsub/conduits/shards",
@@ -56,22 +57,43 @@ extension HelixClient {
         return response.page
     }
 
+    @available(*, deprecated, message: "Get Conduit Shards does not support a `first` parameter; call fetchConduitShardsPage(conduitID:status:after:) instead.")
+    public func fetchConduitShardsPage(
+        conduitID: String,
+        status: ConduitShardStatus? = nil,
+        first: Int?,
+        after cursor: String? = nil
+    ) async throws -> HelixPage<EventSubConduitShard> {
+        _ = first
+        return try await fetchConduitShardsPage(conduitID: conduitID, status: status, after: cursor)
+    }
+
     /// Returns an async sequence of EventSub conduit shards.
+    ///
+    /// Get Conduit Shards does not support a `first` page-size parameter.
     ///
     /// - Parameters:
     ///   - conduitID: The conduit whose shards are returned.
     ///   - status: Optional shard status filter.
-    ///   - pageSize: Optional page size. Twitch currently allows up to 100.
     /// - Returns: A lazy async sequence that requests the next page as needed.
     /// - SeeAlso: [Get Conduit Shards](https://dev.twitch.tv/docs/api/reference/#get-conduit-shards)
     public func conduitShards(
         conduitID: String,
-        status: ConduitShardStatus? = nil,
-        pageSize: Int? = nil
+        status: ConduitShardStatus? = nil
     ) -> HelixPagedSequence<EventSubConduitShard> {
-        var queryItems = [URLQueryItem(name: "conduit_id", value: conduitID)]
-        HelixQuery.append(HelixQuery.item("status", status?.rawValue), to: &queryItems)
-        return pagedRequest(endpoint: "eventsub/conduits/shards", queryItems: queryItems, pageSize: pageSize)
+        HelixPagedSequence { cursor in
+            try await fetchConduitShardsPage(conduitID: conduitID, status: status, after: cursor)
+        }
+    }
+
+    @available(*, deprecated, message: "Get Conduit Shards does not support a page size; call conduitShards(conduitID:status:) instead.")
+    public func conduitShards(
+        conduitID: String,
+        status: ConduitShardStatus? = nil,
+        pageSize: Int?
+    ) -> HelixPagedSequence<EventSubConduitShard> {
+        _ = pageSize
+        return conduitShards(conduitID: conduitID, status: status)
     }
 
     /// Updates one or more EventSub conduit shards.
@@ -247,7 +269,9 @@ public struct EventSubConduitShardTransport: Codable, Sendable, Equatable {
         case .websocket:
             try EventSubSubscriptionTransport.websocket(sessionID: sessionID ?? "").validate()
         case .conduit, .unknown:
-            break
+            throw HelixError.badRequest(
+                .fallback(status: 400, message: "Conduit shard transport method must be webhook or websocket, got '\(method.rawValue)'")
+            )
         }
     }
 }

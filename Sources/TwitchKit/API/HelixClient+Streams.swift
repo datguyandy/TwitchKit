@@ -74,18 +74,17 @@ extension HelixClient {
         type: TwitchStreamType? = nil,
         pageSize: Int? = nil
     ) -> HelixPagedSequence<TwitchStream> {
-        var queryItems =
-            HelixQuery.items("user_id", values: userIDs)
-            + HelixQuery.items("user_login", values: userLogins)
-            + HelixQuery.items("game_id", values: gameIDs)
-            + HelixQuery.items("language", values: languages)
-        HelixQuery.append(HelixQuery.item("type", type?.rawValue), to: &queryItems)
-
-        return pagedRequest(
-            endpoint: "streams",
-            queryItems: queryItems,
-            pageSize: pageSize
-        )
+        HelixPagedSequence { cursor in
+            try await fetchStreamsPage(
+                userIDs: userIDs,
+                userLogins: userLogins,
+                gameIDs: gameIDs,
+                languages: languages,
+                type: type,
+                first: pageSize,
+                after: cursor
+            )
+        }
     }
 
     /// Gets a user's live stream, if the user is currently broadcasting.

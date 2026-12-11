@@ -1,7 +1,7 @@
 import Foundation
 
 /// A chat message type with forward-compatible support for values Twitch may add later.
-public enum ChatMessageType: Codable, RawRepresentable, Sendable, Equatable {
+public enum ChatMessageType: Codable, RawRepresentable, Sendable, Hashable {
     case text
     case channelPointsHighlighted
     case channelPointsSubOnly
@@ -45,7 +45,7 @@ public enum ChatMessageType: Codable, RawRepresentable, Sendable, Equatable {
 }
 
 /// A fragment type within an EventSub chat message.
-public enum ChatFragmentType: Codable, RawRepresentable, Sendable, Equatable {
+public enum ChatFragmentType: Codable, RawRepresentable, Sendable, Hashable {
     case text
     case cheermote
     case emote
@@ -86,7 +86,7 @@ public enum ChatFragmentType: Codable, RawRepresentable, Sendable, Equatable {
 }
 
 /// A Twitch subscription tier.
-public enum SubscriptionTier: Codable, RawRepresentable, Sendable, Equatable {
+public enum SubscriptionTier: Codable, RawRepresentable, Sendable, Hashable {
     case tier1
     case tier2
     case tier3
@@ -104,11 +104,11 @@ public enum SubscriptionTier: Codable, RawRepresentable, Sendable, Equatable {
     }
 
     public init(rawValue: String) {
-        self = switch rawValue {
+        self = switch rawValue.lowercased() {
         case "1000": .tier1
         case "2000": .tier2
         case "3000": .tier3
-        case "Prime": .prime
+        case "prime": .prime
         default: .unknown(rawValue)
         }
     }
@@ -124,7 +124,7 @@ public enum SubscriptionTier: Codable, RawRepresentable, Sendable, Equatable {
 }
 
 /// A Twitch badge click action with forward-compatible support for new values.
-public enum BadgeClickAction: Codable, RawRepresentable, Sendable, Equatable {
+public enum BadgeClickAction: Codable, RawRepresentable, Sendable, Hashable {
     case none
     case subscribeToChannel
     case visitURL
@@ -159,15 +159,23 @@ public enum BadgeClickAction: Codable, RawRepresentable, Sendable, Equatable {
 }
 
 /// A Twitch stream type with forward-compatible support for new values.
-public enum TwitchStreamType: Codable, RawRepresentable, Sendable, Equatable {
+public enum TwitchStreamType: Codable, RawRepresentable, Sendable, Hashable {
     case all
     case live
+    case playlist
+    case watchParty
+    case premiere
+    case rerun
     case unknown(String)
 
     public var rawValue: String {
         switch self {
         case .all: "all"
         case .live: "live"
+        case .playlist: "playlist"
+        case .watchParty: "watch_party"
+        case .premiere: "premiere"
+        case .rerun: "rerun"
         case .unknown(let value): value
         }
     }
@@ -176,6 +184,10 @@ public enum TwitchStreamType: Codable, RawRepresentable, Sendable, Equatable {
         self = switch rawValue {
         case "all": .all
         case "live": .live
+        case "playlist": .playlist
+        case "watch_party": .watchParty
+        case "premiere": .premiere
+        case "rerun": .rerun
         default: .unknown(rawValue)
         }
     }
@@ -191,7 +203,7 @@ public enum TwitchStreamType: Codable, RawRepresentable, Sendable, Equatable {
 }
 
 /// An EventSub transport method with forward-compatible support for new values.
-public enum EventSubTransportMethod: Codable, RawRepresentable, Sendable, Equatable {
+public enum EventSubTransportMethod: Codable, RawRepresentable, Sendable, Hashable {
     case webhook
     case websocket
     case conduit
@@ -231,7 +243,7 @@ public enum EventSubTransportMethod: Codable, RawRepresentable, Sendable, Equata
 /// `CANCELED`), so `rawValue` emits uppercase. Decoding matches
 /// case-insensitively to also tolerate lowercase inputs such as EventSub's
 /// redemption payloads.
-public enum ChannelPointsRedemptionStatus: Codable, RawRepresentable, Sendable, Equatable {
+public enum ChannelPointsRedemptionStatus: Codable, RawRepresentable, Sendable, Hashable {
     case unknown(String)
     case unfulfilled
     case fulfilled

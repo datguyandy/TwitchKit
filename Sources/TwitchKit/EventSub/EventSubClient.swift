@@ -15,6 +15,12 @@ public protocol EventSubWebSocket: AnyObject, Sendable {
     func resume()
     func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
     func receive() async throws -> URLSessionWebSocketTask.Message
+    /// The close code received from the server when the socket closes, or `.invalid` if none.
+    var closeCode: URLSessionWebSocketTask.CloseCode { get }
+}
+
+extension EventSubWebSocket {
+    public var closeCode: URLSessionWebSocketTask.CloseCode { .invalid }
 }
 
 // Same-module conformance of the real socket type to our own protocol.
@@ -121,11 +127,16 @@ public actor EventSubClient {
     // (the envelope pass in handleMessage and the typed notification pass).
     private let messageDecoder = JSONDecoder.twitch()
     private var webSocketTask: (any EventSubWebSocket)?
+    /// Candidate socket opened during a Twitch `session_reconnect` handoff
+    /// until it delivers `session_welcome` and replaces `webSocketTask`.
+    private var pendingReconnectTask: (any EventSubWebSocket)?
     private var sessionID: String?
     private var pendingSubscriptionDeletes: Set<String> = []
     private var receiveTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var keepaliveTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var nextReconnectTaskID: UInt64 = 0
+    private var activeReconnectTaskID: UInt64 = 0
     private var keepaliveDeadline: ContinuousClock.Instant?
     private var keepaliveTimeout: Int = 10
     private var reconnectAttempts: Int = 0
@@ -138,6 +149,9 @@ public actor EventSubClient {
     private var desiredSubscriptionsByID: [String: EventSubSubscription] = [:]
     /// Record ids of subscriptions created on the current session.
     private var activeSubscriptionsByID: [String: EventSubSubscription] = [:]
+    /// Subscriptions known to be live on the current session (including ones
+    /// that answered 409 without naming an existing id).
+    private var confirmedSessionSubscriptions: Set<EventSubSubscription> = []
 
     // Chat-room bookkeeping, used by `joinChat` (ChatRoom.swift). Several
     // rooms can need the same subscription (a chat view and a mini-player on
@@ -148,16 +162,25 @@ public actor EventSubClient {
     /// Subscriptions a room created, which the last leaving room removes.
     var chatRoomCreatedSubscriptions: Set<EventSubSubscription> = []
     /// In-flight creates, shared by concurrent joins of the same channel.
-    var chatRoomInFlightCreates: [EventSubSubscription: Task<Void, any Error>] = [:]
+    var chatRoomInFlightCreates: [EventSubSubscription: (id: UInt64, task: Task<Void, any Error>)] = [:]
     /// In-flight deletes from rooms leaving, which a new join waits out.
-    var chatRoomInFlightDeletes: [EventSubSubscription: Task<Void, any Error>] = [:]
+    var chatRoomInFlightDeletes: [EventSubSubscription: (id: UInt64, task: Task<Void, any Error>)] = [:]
+    /// Monotonic counter identifying in-flight chat room create/delete tasks.
+    var nextChatRoomTaskID: UInt64 = 0
 
     /// Whether the client currently wants `subscription`, however it was added.
     func isDesired(_ subscription: EventSubSubscription) -> Bool {
         desiredSubscriptions.contains(subscription)
     }
+
+    private func isActiveOnCurrentSession(_ subscription: EventSubSubscription) -> Bool {
+        activeSubscriptionsByID.values.contains(subscription)
+            || confirmedSessionSubscriptions.contains(subscription)
+    }
+
     private var seenMessageIDs: Set<String> = []
     private var seenMessageIDOrder: [String] = []
+    private var seenMessageIDHead: Int = 0
 
     private static let websocketURL = URL(string: "wss://eventsub.wss.twitch.tv/ws")!
 
@@ -204,7 +227,7 @@ public actor EventSubClient {
         // Transitions are few, but an app that never observes them must not
         // accumulate them forever: keep only the newest while nobody listens.
         connectionStateBroadcaster = AsyncBroadcaster(
-            bufferingPolicy: .unbounded,
+            bufferingPolicy: .bufferingNewest(32),
             backlogPolicy: .bufferingNewest(32),
             replaysLatest: true
         )
@@ -218,6 +241,7 @@ public actor EventSubClient {
             task.cancel()
         }
         keepaliveTask?.cancel()
+        pendingReconnectTask?.cancel(with: .goingAway, reason: nil)
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         welcomeContinuation?.resume(throwing: HelixError.networkError("EventSub client deallocated"))
         eventBroadcaster.finish()
@@ -281,6 +305,15 @@ public actor EventSubClient {
     /// Internal, for tests only — true while a welcome wait is parked.
     var hasWelcomeWaiterForTesting: Bool { welcomeContinuation != nil }
 
+    /// Internal, for tests only — number of in-flight chat room subscription creates.
+    var chatRoomInFlightCreatesCountForTesting: Int { chatRoomInFlightCreates.count }
+
+    /// Internal, for tests only — feeds a raw message directly into `handleMessage`
+    /// as if delivered by `socket`, exercising socket-identity guards directly.
+    func handleMessageForTesting(_ text: String, from socket: any EventSubWebSocket) {
+        handleMessage(.string(text), from: socket)
+    }
+
     /// Internal, for tests only — arms the keepalive watchdog the way a
     /// session_welcome/session_keepalive message does.
     func armKeepaliveForTesting() {
@@ -342,8 +375,10 @@ public actor EventSubClient {
         let attempt = Task {
             if let interruptedLadder {
                 await interruptedLadder.value
-                // disconnect() may have run while the ladder wound down.
-                guard shouldReconnect else {
+                // disconnect() may have cancelled this connect() while the
+                // ladder wound down, and a newer connect() may already have set
+                // shouldReconnect = true; never open a socket for a cancelled attempt.
+                guard !Task.isCancelled, shouldReconnect else {
                     throw HelixError.networkError("EventSub disconnected")
                 }
                 if sessionID != nil {
@@ -375,8 +410,10 @@ public actor EventSubClient {
         }
         inFlightConnect = attempt
         defer {
-            inFlightConnect = nil
-            isConnecting = false
+            if inFlightConnect == attempt {
+                inFlightConnect = nil
+                isConnecting = false
+            }
         }
         try await attempt.value
     }
@@ -416,6 +453,7 @@ public actor EventSubClient {
         // one update is handled.
         pathMonitorTask = Task { [weak self] in
             for await status in updates {
+                guard !Task.isCancelled else { return }
                 guard let self else { return }
                 await self.handlePathStatus(status)
             }
@@ -423,6 +461,8 @@ public actor EventSubClient {
     }
 
     private func handlePathStatus(_ status: NetworkPathStatus) {
+        // Ignore queued updates delivered after an explicit disconnect().
+        guard !Task.isCancelled, shouldReconnect else { return }
         switch status {
         case .unsatisfied:
             isNetworkAvailable = false
@@ -433,8 +473,8 @@ public actor EventSubClient {
         case .satisfied:
             let wasOffline = !isNetworkAvailable
             isNetworkAvailable = true
-            // Reconnect immediately if we *want* to be connected but aren't.
-            if wasOffline, shouldReconnect, sessionID == nil {
+            guard wasOffline else { return }
+            if sessionID == nil {
                 reconnectAttempts = 0           // reset backoff — restore is "attempt 1"
                 // A connect() in flight is already connecting; a ladder would
                 // supersede its welcome wait. Let it finish (its failure is
@@ -446,6 +486,12 @@ public actor EventSubClient {
                 reconnectTask?.cancel()
                 emit(.reconnecting)
                 reconnectTask = makeReconnectTask()
+            } else if reconnectTask == nil,
+                      desiredSubscriptions.contains(where: { !isActiveOnCurrentSession($0) }) {
+                // Resume any subscription re-creation that was interrupted by
+                // the offline transition while the socket itself stayed up.
+                reconnectAttempts = 0
+                reconnectTask = makeReconnectTask()
             }
         }
     }
@@ -455,7 +501,7 @@ public actor EventSubClient {
         resetReconnectAttempts: Bool,
         timeout: Duration
     ) async throws {
-        guard shouldReconnect else {
+        guard !Task.isCancelled, shouldReconnect else {
             throw HelixError.networkError("EventSub disconnected")
         }
         if sessionID != nil {
@@ -471,15 +517,7 @@ public actor EventSubClient {
         startReceiveLoop(for: task)
 
         do {
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask { try await self.waitForWelcome() }
-                group.addTask {
-                    try await Task.sleep(for: timeout)
-                    throw HelixError.networkError("Timed out waiting for EventSub session_welcome")
-                }
-                defer { group.cancelAll() }
-                try await group.next()
-            }
+            try await waitForWelcome(for: task, timeout: timeout)
         } catch {
             cleanupFailedConnection(task: task, error: error)
             throw error
@@ -504,8 +542,12 @@ public actor EventSubClient {
             desiredSubscriptionsByID.removeAll()
             chatRoomClaims.removeAll()
             chatRoomCreatedSubscriptions.removeAll()
+            chatRoomInFlightCreates.removeAll()
         }
         shouldReconnect = false
+        inFlightConnect?.cancel()
+        inFlightConnect = nil
+        isConnecting = false
         reconnectTask?.cancel()
         reconnectTask = nil
         pathMonitorTask?.cancel()
@@ -519,10 +561,13 @@ public actor EventSubClient {
         keepaliveTask?.cancel()
         keepaliveTask = nil
         keepaliveDeadline = nil
+        pendingReconnectTask?.cancel(with: .normalClosure, reason: nil)
+        pendingReconnectTask = nil
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
         webSocketTask = nil
         sessionID = nil
         activeSubscriptionsByID.removeAll()
+        confirmedSessionSubscriptions.removeAll()
         pendingSubscriptionDeletes.removeAll()
         clearSeenMessageIDs()
         welcomeContinuation?.resume(throwing: HelixError.networkError("EventSub disconnected"))
@@ -542,8 +587,9 @@ public actor EventSubClient {
         while !created.onCurrentSession, sessionID != nil, generation == subscriptionGeneration {
             do {
                 created = try await createSubscription(subscription)
-            } catch HelixError.conflict(let apiError) where apiError.id != nil {
-                // Already live on this session; createSubscription recorded its id.
+            } catch HelixError.conflict {
+                // Already live on this session (with or without an id in the 409 body);
+                // createSubscription recorded its active status on the current session.
                 break
             }
         }
@@ -591,7 +637,10 @@ public actor EventSubClient {
     /// delete fails, the state for the records still live on Twitch is
     /// restored so the caller can retry.
     private func removeSubscription(_ subscription: EventSubSubscription, alsoDeleting extraID: String?) async throws {
+        let generation = subscriptionGeneration
+        let originalSession = sessionID
         let wasDesired = desiredSubscriptions.contains(subscription)
+        let wasConfirmedOnSession = confirmedSessionSubscriptions.contains(subscription)
         let subscribedIDs = desiredSubscriptionsByID.filter { $0.value == subscription }.map(\.key)
         let activeIDs = Set(activeSubscriptionsByID.filter { $0.value == subscription }.map(\.key))
         forget(subscription)
@@ -599,6 +648,13 @@ public actor EventSubClient {
         var idsToDelete = activeIDs
         if let extraID {
             idsToDelete.insert(extraID)
+        }
+        // If this subscription was recovered from a 409 response that omitted
+        // the existing subscription ID, resolve the live ID on the current
+        // session so unsubscribe() still deletes it on Twitch.
+        if activeIDs.isEmpty, wasConfirmedOnSession, let originalSession,
+           let resolvedID = await resolveLiveSubscriptionID(for: subscription, on: originalSession) {
+            idsToDelete.insert(resolvedID)
         }
 
         var failedIDs: [String] = []
@@ -615,17 +671,56 @@ public actor EventSubClient {
         }
 
         if let firstError {
-            if wasDesired {
-                desiredSubscriptions.insert(subscription)
-            }
-            for id in subscribedIDs {
-                desiredSubscriptionsByID[id] = subscription
-            }
-            for id in failedIDs where activeIDs.contains(id) {
-                activeSubscriptionsByID[id] = subscription
+            // Never resurrect a subscription across disconnect(forgettingSubscriptions: true),
+            // and never restore an old session's active ids onto a newer session.
+            if generation == subscriptionGeneration {
+                if wasDesired {
+                    desiredSubscriptions.insert(subscription)
+                }
+                for id in subscribedIDs {
+                    desiredSubscriptionsByID[id] = subscription
+                }
+                if sessionID == originalSession {
+                    for id in failedIDs {
+                        activeSubscriptionsByID[id] = subscription
+                    }
+                    if wasConfirmedOnSession {
+                        confirmedSessionSubscriptions.insert(subscription)
+                    }
+                }
             }
             throw firstError
         }
+    }
+
+    /// Looks up the server-assigned ID of a live subscription matching
+    /// `subscription` on `session`. Used when a 409 Conflict omitted the ID.
+    private func resolveLiveSubscriptionID(for subscription: EventSubSubscription, on session: String) async -> String? {
+        do {
+            for try await record in api.eventSubSubscriptions(filter: .type(subscription.type)) {
+                if record.version == subscription.version,
+                   record.condition == subscription.condition,
+                   record.transport.sessionID == session {
+                    return record.id
+                }
+            }
+        } catch {
+            logger.warning("⚠️ EventSub: couldn't resolve existing subscription ID for \(subscription.type, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+        return nil
+    }
+
+    /// Extracts an existing subscription ID from a 409 Conflict body, either
+    /// from the explicit `id` field or from a UUID embedded in `message`.
+    private static func conflictSubscriptionID(from error: TwitchAPIError) -> String? {
+        if let id = error.id, !id.isEmpty {
+            return id
+        }
+        let pattern = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/
+        if let match = error.message.firstMatch(of: pattern) {
+            return String(match.0)
+        }
+        return nil
     }
 
     /// Removes every local record of `subscription`, so reconnects no longer
@@ -634,6 +729,7 @@ public actor EventSubClient {
         desiredSubscriptions.remove(subscription)
         desiredSubscriptionsByID = desiredSubscriptionsByID.filter { $0.value != subscription }
         activeSubscriptionsByID = activeSubscriptionsByID.filter { $0.value != subscription }
+        confirmedSessionSubscriptions.remove(subscription)
     }
 
     /// Twitch has already deleted a revoked subscription, and the reasons it
@@ -681,8 +777,11 @@ public actor EventSubClient {
                 isBatchingEnabled: subscription.isBatchingEnabled
             )
         } catch HelixError.conflict(let apiError) {
-            if let id = apiError.id, sessionID == session {
-                activeSubscriptionsByID[id] = subscription
+            if sessionID == session {
+                if let id = Self.conflictSubscriptionID(from: apiError) {
+                    activeSubscriptionsByID[id] = subscription
+                }
+                confirmedSessionSubscriptions.insert(subscription)
             }
             throw HelixError.conflict(apiError)
         }
@@ -691,6 +790,7 @@ public actor EventSubClient {
             return (record, false)
         }
         activeSubscriptionsByID[record.id] = subscription
+        confirmedSessionSubscriptions.insert(subscription)
         logger.info("✅ EventSub: subscribed to \(subscription.type, privacy: .public)")
         return (record, true)
     }
@@ -713,6 +813,7 @@ public actor EventSubClient {
                 guard let task else { return }
                 do {
                     let message = try await task.receive()
+                    guard !Task.isCancelled else { return }
                     guard let self else { return }
                     await self.handleMessage(message, from: task)
                 } catch {
@@ -727,11 +828,36 @@ public actor EventSubClient {
     private func receiveLoopDidEnd(for task: any EventSubWebSocket, error: any Error) {
         receiveTasks.removeValue(forKey: ObjectIdentifier(task as AnyObject))
         guard !Task.isCancelled else { return }
+        if pendingReconnectTask === task {
+            // The candidate socket in a `session_reconnect` handoff failed before
+            // welcoming. Resume the welcome wait so `reconnectTo` handles cleanup
+            // and fallback once instead of double-disconnecting.
+            pendingReconnectTask = nil
+            welcomeContinuation?.resume(throwing: error)
+            welcomeContinuation = nil
+            return
+        }
         guard webSocketTask === task else { return }
+        // Twitch close code 4003 ("connection unused") fires when a socket sits
+        // open ~10s with zero subscriptions. Reconnecting with no subscriptions
+        // would loop every 10s forever; park cleanly in `.disconnected` instead.
+        if task.closeCode.rawValue == 4003, desiredSubscriptions.isEmpty {
+            logger.info("🔌 EventSub: closed with 4003 (connection unused) and no desired subscriptions; staying disconnected")
+            shouldReconnect = false
+            handleDisconnect()
+            emit(.disconnected)
+            return
+        }
         handleDisconnect()
     }
 
     private func handleMessage(_ message: URLSessionWebSocketTask.Message, from task: any EventSubWebSocket) {
+        // Reject frames buffered on a socket that has already been disconnected
+        // or superseded. During a `session_reconnect` handoff, both the active
+        // socket (`webSocketTask`) and the incoming candidate (`pendingReconnectTask`)
+        // are allowed to deliver frames.
+        guard webSocketTask === task || pendingReconnectTask === task else { return }
+
         guard case .string(let text) = message,
               let data = text.data(using: .utf8) else {
             logger.warning("⚠️ EventSub: received non-string message")
@@ -748,18 +874,36 @@ public actor EventSubClient {
             return
         }
 
-        guard rememberMessageID(envelope.metadata.messageID) else {
-            logger.debug("EventSub: ignoring duplicate message \(envelope.metadata.messageID)")
-            return
+        // Don't let periodic keepalives crowd notification IDs out of the dedup cache.
+        if envelope.metadata.messageType != "session_keepalive" {
+            guard rememberMessageID(envelope.metadata.messageID) else {
+                logger.debug("EventSub: ignoring duplicate message \(envelope.metadata.messageID)")
+                return
+            }
         }
 
         switch envelope.metadata.messageType {
         case "session_welcome":
-            sessionID = envelope.payload.session?.id
-            keepaliveTimeout = envelope.payload.session?.keepaliveTimeoutSeconds ?? 10
+            guard let newSessionID = envelope.payload.session?.id, !newSessionID.isEmpty else {
+                logger.warning("⚠️ EventSub: ignoring session_welcome without a session ID")
+                return
+            }
+            if pendingReconnectTask === task {
+                let previousTask = webSocketTask
+                webSocketTask = task
+                pendingReconnectTask = nil
+                if let previousTask, previousTask !== task {
+                    previousTask.cancel(with: .normalClosure, reason: nil)
+                    cancelReceiveTask(for: previousTask)
+                }
+            } else if webSocketTask !== task {
+                return
+            }
+            sessionID = newSessionID
+            keepaliveTimeout = max(1, envelope.payload.session?.keepaliveTimeoutSeconds ?? 10)
             // A new session ends the outage: the next one gets a full ladder.
             reconnectAttempts = 0
-            logger.info("🟢 EventSub: session_welcome — id=\(self.sessionID ?? "nil"), keepalive=\(self.keepaliveTimeout)s")
+            logger.info("🟢 EventSub: session_welcome — id=\(newSessionID), keepalive=\(self.keepaliveTimeout)s")
             updateKeepaliveDeadline()
             emit(.connected)
             // Resume connect() — caller was waiting for session ID
@@ -767,10 +911,13 @@ public actor EventSubClient {
             welcomeContinuation = nil
 
         case "session_keepalive":
+            guard webSocketTask === task else { return }
             updateKeepaliveDeadline()
 
         case "notification":
-            updateKeepaliveDeadline()
+            if webSocketTask === task {
+                updateKeepaliveDeadline()
+            }
             let subType = envelope.metadata.subscriptionType ?? "unknown"
             logger.debug("EventSub notification: \(subType, privacy: .public)")
             let event = parseNotificationEvent(type: subType, envelopeData: data)
@@ -792,10 +939,18 @@ public actor EventSubClient {
                     return
                 }
                 reconnectTask?.cancel()
+                nextReconnectTaskID &+= 1
+                let taskID = nextReconnectTaskID
+                activeReconnectTaskID = taskID
                 // [weak self] like every other stored task: a strong capture here
                 // would pin the client between task creation and completion even
                 // after the last external reference is dropped.
                 reconnectTask = Task { [weak self] in
+                    defer {
+                        Task { [weak self] in
+                            await self?.clearFinishedReconnectTask(id: taskID)
+                        }
+                    }
                     await self?.reconnectTo(url, replacing: task)
                 }
             }
@@ -858,11 +1013,7 @@ public actor EventSubClient {
                 switch step {
                 case .sleep(let deadline):
                     try? await ContinuousClock().sleep(until: deadline)
-                case .expired:
-                    await self?.keepaliveDidExpire()
-                    return
-                case .idle:
-                    await self?.clearExitedKeepaliveTask()
+                case .stop:
                     return
                 }
             }
@@ -870,62 +1021,64 @@ public actor EventSubClient {
     }
 
     /// One decision of the keepalive watchdog. `.sleep` when the deadline is
-    /// still ahead (keepalive/notification messages keep pushing it forward),
-    /// `.expired` when it has passed, `.idle` when there is no deadline at all
-    /// (the connection was torn down, so the watchdog should exit).
+    /// still ahead; `.stop` when the watchdog has handled expiry or observed
+    /// a nil deadline and exited. Expiry and `handleDisconnect()` execute in
+    /// the same actor turn so a late keepalive cannot race between them.
     private enum KeepaliveStep: Sendable {
         case sleep(until: ContinuousClock.Instant)
-        case expired
-        case idle
+        case stop
     }
 
     /// Computed on the actor so the watchdog Task reads a consistent deadline.
     private func keepaliveWatchdogStep() -> KeepaliveStep {
-        guard let deadline = keepaliveDeadline else { return .idle }
+        guard !Task.isCancelled else { return .stop }
+        guard let deadline = keepaliveDeadline else {
+            keepaliveTask = nil
+            return .stop
+        }
         if ContinuousClock().now < deadline {
             return .sleep(until: deadline)
         }
-        return .expired
-    }
-
-    /// The keepalive deadline passed without a message — treat the socket as
-    /// dead. Runs on the actor from the watchdog Task; the cancellation guard
-    /// closes the hop between step computation and this call: disconnect()
-    /// may have cancelled this watchdog (and possibly armed a fresh one) in
-    /// between, and a stale watchdog must not nil the new task or tear down
-    /// the new connection.
-    private func keepaliveDidExpire() {
-        guard !Task.isCancelled else { return }
         keepaliveTask = nil
         handleDisconnect()
-    }
-
-    /// The watchdog observed a nil deadline and is exiting — drop our
-    /// reference to it. Same stale-watchdog guard as `keepaliveDidExpire()`.
-    private func clearExitedKeepaliveTask() {
-        guard !Task.isCancelled else { return }
-        keepaliveTask = nil
+        return .stop
     }
 
     // MARK: - Reconnection
 
     private func reconnectTo(_ url: URL, replacing oldTask: any EventSubWebSocket) async {
         guard shouldReconnect, webSocketTask === oldTask else { return }
+        if let previousPending = pendingReconnectTask {
+            previousPending.cancel(with: .goingAway, reason: nil)
+            cancelReceiveTask(for: previousPending)
+            pendingReconnectTask = nil
+        }
+
         let newTask = socketFactory(url)
-        webSocketTask = newTask
+        pendingReconnectTask = newTask
         newTask.resume()
         startReceiveLoop(for: newTask)
 
         do {
-            try await waitForWelcome(timeout: .seconds(15))
-            oldTask.cancel(with: .normalClosure, reason: nil)
-            cancelReceiveTask(for: oldTask)
+            try await waitForWelcome(for: newTask, timeout: .seconds(15))
+            // `handleMessage` already cancelled `oldTask` and its receive task
+            // when `newTask`'s `session_welcome` arrived and swapped `webSocketTask`.
+            // If `session_reconnect` interrupted a previous resubscribe pass,
+            // finish creating any desired subscriptions not yet active.
+            if shouldReconnect,
+               sessionID != nil,
+               desiredSubscriptions.contains(where: { !isActiveOnCurrentSession($0) }) {
+                await resubscribeAfterConnect()
+            }
         } catch {
             newTask.cancel(with: .goingAway, reason: nil)
             cancelReceiveTask(for: newTask)
-            if webSocketTask === newTask {
-                webSocketTask = oldTask
+            if pendingReconnectTask === newTask {
+                pendingReconnectTask = nil
             }
+            // Only fall back to the ladder if we were not cancelled/disconnected
+            // and `oldTask` is still the live socket this handoff was replacing.
+            guard !Task.isCancelled, shouldReconnect, webSocketTask === oldTask else { return }
             handleDisconnect()
         }
     }
@@ -936,10 +1089,13 @@ public actor EventSubClient {
         keepaliveTask?.cancel()
         keepaliveTask = nil
         keepaliveDeadline = nil
+        pendingReconnectTask?.cancel(with: .goingAway, reason: nil)
+        pendingReconnectTask = nil
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         webSocketTask = nil
         sessionID = nil
         activeSubscriptionsByID.removeAll()
+        confirmedSessionSubscriptions.removeAll()
         pendingSubscriptionDeletes.removeAll()
         // Deliberately NOT clearing seenMessageIDs: Twitch replays
         // notifications across reconnects within its redelivery window, and
@@ -970,23 +1126,41 @@ public actor EventSubClient {
     /// live channels, which retry forever. Self is re-acquired per step and
     /// never held across the backoff sleep.
     private func makeReconnectTask() -> Task<Void, Never> {
-        Task { [weak self] in
+        nextReconnectTaskID &+= 1
+        let taskID = nextReconnectTaskID
+        activeReconnectTaskID = taskID
+        return Task { [weak self] in
+            defer {
+                Task { [weak self] in
+                    await self?.clearFinishedReconnectTask(id: taskID)
+                }
+            }
             while !Task.isCancelled {
                 guard let delay = await self?.nextReconnectDelay() else { return }
                 try? await Task.sleep(for: delay)
+                guard !Task.isCancelled else { return }
                 guard let finished = await self?.performReconnectAttempt() else { return }
                 if finished { return }
             }
         }
     }
 
+    private func clearFinishedReconnectTask(id: UInt64) {
+        if activeReconnectTaskID == id {
+            reconnectTask = nil
+        }
+    }
+
     /// Evaluates the reconnect gates and backoff ladder for the next attempt.
     /// Returns the delay to sleep before attempting, or `nil` to park/stop.
     private func nextReconnectDelay() async -> Duration? {
-        guard shouldReconnect else { return nil }
+        guard !Task.isCancelled, shouldReconnect else { return nil }
         guard isNetworkAvailable else { emit(.waitingForNetwork); return nil }  // park
 
         let keepReconnecting = await shouldKeepReconnecting()
+        // Re-check after suspension: connect(), disconnect(), or a path change
+        // may have cancelled this ladder while `shouldKeepReconnecting` ran.
+        guard !Task.isCancelled, shouldReconnect else { return nil }
         reconnectAttempts += 1
         let decision = reconnectDecision(
             networkAvailable: isNetworkAvailable,
@@ -1037,7 +1211,7 @@ public actor EventSubClient {
         }
     }
 
-    private func waitForWelcome() async throws {
+    private func waitForWelcome(for task: (any EventSubWebSocket)? = nil) async throws {
         // Cancellation-aware: connect()'s timeout works by cancelling this
         // wait via the task group, and the group must then AWAIT the cancelled
         // child — a continuation that ignores cancellation would block the
@@ -1055,6 +1229,14 @@ public actor EventSubClient {
                 // a dead wait has no business tearing down a live one.
                 if Task.isCancelled {
                     continuation.resume(throwing: CancellationError())
+                    return
+                }
+                // `session_welcome` may arrive on `task` between `task.resume()`
+                // and this child task parking on `welcomeContinuation`. If the
+                // socket has already welcomed, succeed immediately instead of
+                // waiting for a second welcome until the timeout expires.
+                if let task, webSocketTask === task, sessionID != nil {
+                    continuation.resume()
                     return
                 }
                 welcomeContinuation?.resume(throwing: HelixError.networkError("Superseded EventSub connection attempt"))
@@ -1088,9 +1270,9 @@ public actor EventSubClient {
         continuation.resume(throwing: CancellationError())
     }
 
-    private func waitForWelcome(timeout: Duration) async throws {
+    private func waitForWelcome(for task: (any EventSubWebSocket)? = nil, timeout: Duration) async throws {
         try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask { try await self.waitForWelcome() }
+            group.addTask { try await self.waitForWelcome(for: task) }
             group.addTask {
                 try await Task.sleep(for: timeout)
                 throw HelixError.networkError("Timed out waiting for EventSub session_welcome")
@@ -1101,14 +1283,16 @@ public actor EventSubClient {
     }
 
     private func cleanupFailedConnection(task: any EventSubWebSocket, error: any Error) {
-        cancelReceiveTasks()
+        task.cancel(with: .goingAway, reason: nil)
+        cancelReceiveTask(for: task)
+        // Only tear down shared connection state if `task` is still the active
+        // socket — a cancelled attempt must never kill a newer connect()'s
+        // receive loop, session, keepalive watchdog, or welcome continuation.
+        guard webSocketTask === task else { return }
         keepaliveTask?.cancel()
         keepaliveTask = nil
         keepaliveDeadline = nil
-        task.cancel(with: .goingAway, reason: nil)
-        if webSocketTask === task {
-            webSocketTask = nil
-        }
+        webSocketTask = nil
         sessionID = nil
         // seenMessageIDs survives here for the same reason as in
         // handleDisconnect(): a failed attempt is usually followed by a
@@ -1118,7 +1302,8 @@ public actor EventSubClient {
     }
 
     /// Records a message id in the dedup cache, returning `false` for
-    /// duplicates. The cache spans reconnects (see `maxSeenMessageIDs`).
+    /// duplicates. The cache spans reconnects (see `maxSeenMessageIDs`) and
+    /// uses a sliding head index for amortized O(1) eviction.
     private func rememberMessageID(_ messageID: String) -> Bool {
         let insertResult = seenMessageIDs.insert(messageID)
         guard insertResult.inserted else {
@@ -1126,12 +1311,15 @@ public actor EventSubClient {
         }
 
         seenMessageIDOrder.append(messageID)
-        let overflow = seenMessageIDOrder.count - Self.maxSeenMessageIDs
-        if overflow > 0 {
-            for staleMessageID in seenMessageIDOrder.prefix(overflow) {
-                seenMessageIDs.remove(staleMessageID)
+        let activeCount = seenMessageIDOrder.count - seenMessageIDHead
+        if activeCount > Self.maxSeenMessageIDs {
+            let staleMessageID = seenMessageIDOrder[seenMessageIDHead]
+            seenMessageIDs.remove(staleMessageID)
+            seenMessageIDHead += 1
+            if seenMessageIDHead >= Self.maxSeenMessageIDs {
+                seenMessageIDOrder.removeFirst(seenMessageIDHead)
+                seenMessageIDHead = 0
             }
-            seenMessageIDOrder.removeFirst(overflow)
         }
         return true
     }
@@ -1139,6 +1327,7 @@ public actor EventSubClient {
     private func clearSeenMessageIDs() {
         seenMessageIDs.removeAll(keepingCapacity: true)
         seenMessageIDOrder.removeAll(keepingCapacity: true)
+        seenMessageIDHead = 0
     }
 
     /// Re-creates every desired subscription on the current (fresh) session.
@@ -1161,7 +1350,7 @@ public actor EventSubClient {
         // re-creating everything (the previous shape) meant a mid-loop failure
         // retried already-created subscriptions next round — Twitch answers
         // those duplicates with 409s, wedging the ladder forever.
-        for subscription in desiredSubscriptions where !activeSubscriptionsByID.values.contains(subscription) {
+        for subscription in desiredSubscriptions where !isActiveOnCurrentSession(subscription) {
             // The socket can drop mid-round; don't let createSubscription's
             // "no session" error read as a rejection of this subscription.
             guard let session = sessionID else {
@@ -1175,12 +1364,20 @@ public actor EventSubClient {
                 // session (e.g. a previous pass created it but we lost the
                 // response). It is live server-side, so treat it as
                 // already-subscribed rather than failing the whole round.
-                // createSubscription recorded the id Twitch names in the 409.
+                // createSubscription recorded any id Twitch named in the 409.
                 logger.warning("⚠️ EventSub: \(subscription.type, privacy: .public) already subscribed on this session (409) — continuing")
                 // Unsubscribed while the create was in flight: delete it.
-                if let id = apiError.id, sessionID == session, !desiredSubscriptions.contains(subscription) {
-                    pendingSubscriptionDeletes.insert(id)
-                    try await retryPendingSubscriptionDeletes()
+                if sessionID == session, !desiredSubscriptions.contains(subscription) {
+                    let resolvedID: String?
+                    if let directID = Self.conflictSubscriptionID(from: apiError) {
+                        resolvedID = directID
+                    } else {
+                        resolvedID = await resolveLiveSubscriptionID(for: subscription, on: session)
+                    }
+                    if let resolvedID, sessionID == session {
+                        pendingSubscriptionDeletes.insert(resolvedID)
+                        try await retryPendingSubscriptionDeletes()
+                    }
                 }
                 continue
             } catch let error as HelixError where Self.isPermanentSubscriptionFailure(error) {

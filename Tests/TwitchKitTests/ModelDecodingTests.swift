@@ -301,14 +301,21 @@ final class ModelDecodingTests: XCTestCase {
     }
 
     func test_emoteImageURLFallback() throws {
-        let emote = TwitchEmote(
+        let staticOnly = TwitchEmote(
             id: "304456832", name: "test", images: nil,
             format: ["static"], scale: ["1.0"], themeMode: ["dark"],
             template: nil, tier: nil, emoteType: nil, emoteSetID: nil
         )
+        let fallbackURL = try XCTUnwrap(staticOnly.imageURL(format: "animated", theme: "light", scale: "2.0"))
+        XCTAssertEqual(fallbackURL.absoluteString, "https://static-cdn.jtvnw.net/emoticons/v2/304456832/static/light/2.0")
 
-        let url = try XCTUnwrap(emote.imageURL(format: "animated", theme: "light", scale: "2.0"))
-        XCTAssertEqual(url.absoluteString, "https://static-cdn.jtvnw.net/emoticons/v2/304456832/animated/light/2.0")
+        let animated = TwitchEmote(
+            id: "304456832", name: "test", images: nil,
+            format: ["static", "animated"], scale: ["1.0"], themeMode: ["dark"],
+            template: nil, tier: nil, emoteType: nil, emoteSetID: nil
+        )
+        let animatedURL = try XCTUnwrap(animated.imageURL(format: "animated", theme: "light", scale: "2.0"))
+        XCTAssertEqual(animatedURL.absoluteString, "https://static-cdn.jtvnw.net/emoticons/v2/304456832/animated/light/2.0")
     }
 
     // MARK: - TwitchBadgeSet

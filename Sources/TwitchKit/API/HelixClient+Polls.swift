@@ -15,7 +15,7 @@ extension HelixClient {
 
         var queryItems = [URLQueryItem(name: "broadcaster_id", value: broadcasterID)]
         queryItems += HelixQuery.items("id", values: ids)
-        try HelixQuery.appendPagination(to: &queryItems, first: first, after: cursor)
+        try HelixQuery.appendPagination(to: &queryItems, first: first, after: cursor, validRange: 1...20)
 
         let response: HelixResponse<TwitchPoll> = try await request(endpoint: "polls", queryItems: queryItems)
         return response.page
@@ -65,9 +65,14 @@ extension HelixClient {
         first: Int? = nil,
         after cursor: String? = nil
     ) async throws -> HelixPage<TwitchPrediction> {
+        guard ids.count <= 25 else {
+            throw HelixError.badRequest(
+                TwitchAPIError.fallback(status: 400, message: "Twitch allows up to 25 prediction IDs")
+            )
+        }
         var queryItems = [URLQueryItem(name: "broadcaster_id", value: broadcasterID)]
         queryItems += HelixQuery.items("id", values: ids)
-        try HelixQuery.appendPagination(to: &queryItems, first: first, after: cursor)
+        try HelixQuery.appendPagination(to: &queryItems, first: first, after: cursor, validRange: 1...25)
 
         let response: HelixResponse<TwitchPrediction> = try await request(endpoint: "predictions", queryItems: queryItems)
         return response.page

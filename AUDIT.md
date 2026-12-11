@@ -1,6 +1,33 @@
 # TwitchKit Code Audit
 
-## Current audit — 2026-10-18
+## Current audit — 2026-12-11
+
+**Starting state:** `main` at `0bc3a4a` (0.5.0), clean, 398 passing tests.
+
+**Method:** four parallel subsystem audits (Auth/Security/Keychain/Webhooks, EventSub/WebSockets/Concurrency, Helix API & Networking, and Models/Public API/Docs/Tests), direct source verification of every finding, regression tests for every fix, followed by two independent adversarial code reviews (**Claude Opus 5.5** and **GPT-6.1 Sol High**) whose findings were also resolved and covered by tests.
+
+### Findings addressed
+
+| Priority | Area | Finding | Resolution |
+| --- | --- | --- | --- |
+| High | Auth | `logout()` left `inFlightRefresh` running (unrevoked minted tokens & cross-user coalescing); concurrent refresh could defeat a gated `setToken` replacement | FIFO serialized storage mutation queue (`withSerializedStorage`); detach `inFlightRefresh` on `logout()`/`setToken()`; superseded refreshes revoke minted tokens in background; failed `setToken` preserves cache & refresh; `logout()` revokes even if storage delete throws |
+| High | Auth | `validateCurrentToken()` passed post-await `tokenRevision` and failed to clear Twitch-rejected refreshed tokens | Capture `postRefreshRevision` before `/validate`, forget rejected refreshed tokens, handle concurrent logout as `.signedOut`, bound recursion |
+| High | Security | Static `EventSubWebhookVerifier.isValid`/`isSignatureValid` accepted empty/invalid secrets and empty `messageID` | Enforce `validateSecret` and `!messageID.isEmpty`; reject negative `maxAge`; stream HMAC and use CryptoKit constant-time `==` |
+| High | EventSub | `cleanupFailedConnection` unconditionally killed active sockets; `disconnect()` didn't cancel `inFlightConnect`; `reconnectTo` double-disconnected/leaked `oldTask`; `handleMessage` lacked socket-identity guards; `waitForWelcome` raced fast welcomes | Guard cleanup by `webSocketTask === task`; cancel `inFlightConnect` on `disconnect()` and guard cancelled ladder wind-downs; track `pendingReconnectTask` for handoff; guard `handleMessage` by socket identity; short-circuit `waitForWelcome(for:)` if already welcomed |
+| High | EventSub | `ChatRoom.joinChat` stale `create` could reconnect signed-out clients; racing joins/revocations skipped missing subscriptions; `removeSubscription` rollback ignored generation/session | Re-check `subscriptionGeneration` before `subscribe` and mutation; guard `defer` slots by task ID; recreate missing desired subs; guard `removeSubscription` rollback by generation & session |
+| High | Helix | `sendExtensionChatMessage` sent `broadcaster_id` in body instead of query; `StreamMarker.url` missed uppercase `"URL"`; `ChannelStreamSchedule` failed on null `segments`/`end_time` | Move `broadcaster_id` to query; explicit `CodingKeys` for `"URL"`; optional `endTime`, null-tolerant `segments`, `Int?` duration, populated `metadata` |
+| High | Models | Anonymous `EventSubChatNotification` (`chatter_user_*` null), batched/unbatched `EventSubDropEntitlementGrant`, and v1 `unlocked_emote` failed decoding | Optional `chatterUser*`; single-object & batched `"events"` decoding with `grants: [Grant]?` preserving every grant ID; `unlockedEmote: Emote?` |
+| High | API / Tests / Docs | `TwitchClient` had no `redirectURI` parameter; `DeprecatedLabelTests` was neutered by 0.5.0 rename; DocC `AuthenticationGuide.md` recommended client secret + custom URL scheme; `Helix.md` had non-compiling snippet | Expose `redirectURI`, `keychainAccessGroup`, and `appTokenProvider` on `TwitchClient`; restore `DeprecatedLabelTests`; add 32 regression tests in `AuditRegressionTests`; align docs & fix broken snippets |
+| Medium | Security / Keychain | `parseCallback` merged query+fragment (hybrid CSRF); non-JSON 403 proxy pages wiped sessions; `KeychainStore.delete` swallowed errors; `namespace: nil` collided with `"default"`; failed migration deleted legacy token | Strict query/fragment separation + `expectedRedirectURI`; `TwitchOAuthError.isFallbackResponse`; throwing `KeychainError.deleteFailed`; isolate namespaces & delete legacy key only after save succeeds; refuse 3xx redirects on `ephemeralSession`; redact `ExtensionSecret` & `GuestStarSettings` |
+| Medium | EventSub / Helix | Keepalive watchdog TOCTOU; close code `4003` infinite loop; id-less 409 un-deletable; 401 after 429/503 retry not refreshed; `HelixRateLimit.secondsUntilReset` overflow; `TwitchEmote.imageURL` static fallback & root `template`; raw `DecodingError` leaks; validation mismatches | Same-turn keepalive expiry; stop looping on `4003` with zero desired subs; resolve live ID on 409 `unsubscribe`; move 401 inside retry loop + HTTP-date `Retry-After` + overflow clamp + multi-step cursor-cycle guard; propagate emote `template` & fix fallback; wrap raw-data decode errors; fix endpoint bounds & `TwitchKeyCase` `1X` encoding |
+
+### Verification
+
+- `swift test`: **430 tests, 0 failures, 0 compiler warnings** (macOS, Swift 6.2 mode).
+- `swift package generate-documentation --target TwitchKit`: **0 warnings**.
+- `git diff --check`: clean.
+
+## Previous audit — 2026-10-18
 
 **Starting state:** `main` at `2cb0b1d` (0.4.0), clean. Two unmerged branches: `claude/audit-round-2-fixes` (all of its fixes and tests were already on `main`; left in place for the owner to delete) and `claude/affectionate-einstein-0yfloq` (25 commits, based on `main`'s tip, 332 passing tests), which was fast-forwarded into `main` and then corrected by the findings below.
 

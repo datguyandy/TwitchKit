@@ -189,17 +189,20 @@ extension HelixClient {
         broadcasterID: String,
         moderatorID: String,
         unbanRequestID: String,
-        status: UnbanRequestResolutionStatus
+        status: UnbanRequestResolutionStatus,
+        resolutionText: String? = nil
     ) async throws -> UnbanRequest {
+        var queryItems = [
+            URLQueryItem(name: "broadcaster_id", value: broadcasterID),
+            URLQueryItem(name: "moderator_id", value: moderatorID),
+            URLQueryItem(name: "unban_request_id", value: unbanRequestID),
+            URLQueryItem(name: "status", value: status.rawValue),
+        ]
+        HelixQuery.append(HelixQuery.item("resolution_text", resolutionText), to: &queryItems)
         let response: HelixResponse<UnbanRequest> = try await request(
             endpoint: "moderation/unban_requests",
             method: "PATCH",
-            queryItems: [
-                URLQueryItem(name: "broadcaster_id", value: broadcasterID),
-                URLQueryItem(name: "moderator_id", value: moderatorID),
-                URLQueryItem(name: "unban_request_id", value: unbanRequestID),
-                URLQueryItem(name: "status", value: status.rawValue),
-            ]
+            queryItems: queryItems
         )
         guard let request = response.data.first else { throw HelixError.emptyResponse }
         return request

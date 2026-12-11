@@ -7,21 +7,56 @@ import XCTest
 final class DeprecatedLabelTests: XCTestCase {
     @available(*, deprecated)
     func testOldClientLabelsStillBuildClients() {
-        let client = TwitchClient(clientID: "client-id", tokenStore: InMemoryTokenStore())
+        let client = TwitchClient(clientId: "client-id", tokenStore: InMemoryTokenStore())
         XCTAssertEqual(client.clientID, "client-id")
-        XCTAssertEqual(client.clientID, "client-id")
+        XCTAssertEqual(client.clientId, "client-id")
 
-        let auth = TwitchAuth(clientID: "client-id", redirectURI: "myapp://oauth")
+        let auth = TwitchAuth(clientId: "client-id", redirectUri: "myapp://oauth")
         let url = auth.implicitGrantURL(scopes: [.userReadChat])
         XCTAssertTrue(url.absoluteString.contains("redirect_uri=myapp://oauth"), url.absoluteString)
-        XCTAssertEqual(TwitchAuth.redirectURI, TwitchAuth.redirectURI)
+        XCTAssertEqual(TwitchAuth.redirectUri, TwitchAuth.redirectURI)
+
+        let oauth = TwitchOAuthClient(clientId: "client-id", redirectUri: "myapp://oauth2")
+        let oauthURL = oauth.implicitGrantURL(scopes: [.userReadChat])
+        XCTAssertTrue(oauthURL.absoluteString.contains("redirect_uri=myapp://oauth2"), oauthURL.absoluteString)
+
+        let store = KeychainTokenStore(clientId: "client-id", namespace: "ns")
+        _ = store
     }
 
     @available(*, deprecated)
     func testOldRequestInitializerLabelsForward() {
-        XCTAssertEqual(ChannelInfoUpdate(gameID: "509658").gameID, "509658")
-        XCTAssertEqual(PollCreateRequest(broadcasterID: "b", title: "Q", choices: [], duration: 60).broadcasterID, "b")
-        XCTAssertEqual(AutoModMessage(msgID: "m", msgText: "t").msgID, "m")
+        XCTAssertEqual(ChannelInfoUpdate(gameId: "509658").gameID, "509658")
+        XCTAssertEqual(PollCreateRequest(broadcasterId: "b", title: "Q", choices: [], duration: 60).broadcasterID, "b")
+        XCTAssertEqual(PredictionCreateRequest(broadcasterId: "b", title: "P", outcomes: [], predictionWindow: 60).broadcasterID, "b")
+        XCTAssertEqual(AutoModMessage(msgId: "m", msgText: "t").msgID, "m")
+        let optionalDuration: String? = "60"
+        let nilDuration: String? = nil
+        XCTAssertEqual(
+            ChannelStreamScheduleSegmentCreate(
+                startTime: .now,
+                timezone: "UTC",
+                isRecurring: false,
+                duration: optionalDuration,
+                categoryId: "cat"
+            ).duration,
+            60
+        )
+        XCTAssertNil(
+            ChannelStreamScheduleSegmentCreate(
+                startTime: .now,
+                timezone: "UTC",
+                isRecurring: false,
+                duration: nilDuration
+            ).duration
+        )
+        XCTAssertEqual(
+            ChannelStreamScheduleSegmentUpdate(duration: optionalDuration, categoryId: "cat").categoryID,
+            "cat"
+        )
+        XCTAssertNil(
+            ChannelStreamScheduleSegmentUpdate(duration: nilDuration).duration
+        )
     }
 
     func testDefaultedInitializersAreNotAmbiguous() {
@@ -34,10 +69,10 @@ final class DeprecatedLabelTests: XCTestCase {
     func testOldIsLiveLabelStillBuildsClients() {
         let api = HelixClient(
             tokenProvider: TwitchTokenProvider(
-                oauthClient: TwitchOAuthClient(clientID: "client"),
+                oauthClient: TwitchOAuthClient(clientId: "client"),
                 tokenStore: InMemoryTokenStore(token: OAuthToken(accessToken: "token"))
             ),
-            clientID: "client",
+            clientId: "client",
             httpClient: MockHTTPClient(responses: [])
         )
         let eventSub = EventSubClient(api: api, isLive: { true }, pathMonitor: MockNetworkPathMonitor())
@@ -52,12 +87,12 @@ final class DeprecatedLabelTests: XCTestCase {
         XCTAssertEqual(client.clientID, "client-id")
 
         let oldClient = TwitchClient(
-            clientID: "client-id",
+            clientId: "client-id",
             tokenStore: InMemoryTokenStore(),
             isLive: { true },
             pathMonitor: MockNetworkPathMonitor()
         )
-        XCTAssertEqual(oldClient.clientID, "client-id")
+        XCTAssertEqual(oldClient.clientId, "client-id")
     }
 
     func testShouldKeepReconnectingDefaultIsNotAmbiguous() {
@@ -72,6 +107,7 @@ final class DeprecatedLabelTests: XCTestCase {
             .json(statusCode: 200, body: #"{"data":[{"message_id":"m1","is_sent":true}]}"#),
             .json(statusCode: 200, body: #"{"data":[]}"#),
             .json(statusCode: 200, body: #"{"data":[]}"#),
+            .json(statusCode: 200, body: #"{"data":[]}"#),
         ])
         let api = HelixClient(
             tokenProvider: TwitchTokenProvider(
@@ -82,7 +118,7 @@ final class DeprecatedLabelTests: XCTestCase {
             httpClient: transport
         )
 
-        let sent = try await api.sendChatMessage(broadcasterID: "b", senderID: "s", message: "hi")
+        let sent = try await api.sendChatMessage(broadcasterId: "b", senderId: "s", message: "hi")
         let stream = try await api.fetchStream(forUserID: "u")
         // The old spelling keeps its original contract: a missing channel throws.
         do {
@@ -91,11 +127,16 @@ final class DeprecatedLabelTests: XCTestCase {
         } catch HelixError.notFound {
             // Expected.
         }
+        let optionalFirst: Int? = 50
+        let nilFirst: Int? = nil
+        _ = try await api.fetchConduitShardsPage(conduitID: "c1", first: optionalFirst)
+        _ = api.conduitShards(conduitID: "c1", pageSize: nilFirst)
 
         XCTAssertTrue(sent.isSent)
         XCTAssertNil(stream)
         let requests = await transport.recordedRequests()
-        XCTAssertEqual(requests.map { $0.value(forHTTPHeaderField: "Client-Id") }, ["client", "client", "client"])
+        XCTAssertEqual(requests.map { $0.value(forHTTPHeaderField: "Client-Id") }, ["client", "client", "client", "client"])
         XCTAssertEqual(requests[1].url?.absoluteString, "https://api.twitch.tv/helix/streams?user_id=u&first=1")
+        XCTAssertEqual(requests[3].url?.absoluteString, "https://api.twitch.tv/helix/eventsub/conduits/shards?conduit_id=c1")
     }
 }

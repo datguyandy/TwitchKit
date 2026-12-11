@@ -89,18 +89,48 @@ public struct TwitchEmote: Codable, Sendable, Equatable, Identifiable {
     /// Uses the `template` field if available, otherwise falls back to the standard CDN pattern.
     ///
     /// - Parameters:
-    ///   - format: `"static"` or `"animated"`. Falls back to `"static"` if animated not available.
+    ///   - format: `"static"` or `"animated"`. Falls back to `"static"` if `"animated"` is requested
+    ///     but not listed in ``format``.
     ///   - theme: `"dark"` or `"light"`.
     ///   - scale: `"1.0"`, `"2.0"`, or `"3.0"`.
     /// - Returns: A fully resolved CDN URL.
     public func imageURL(format: String = "static", theme: String = "dark", scale: String = "3.0") -> URL? {
+        let resolvedFormat: String
+        if format == "animated", !self.format.isEmpty, !self.format.contains("animated") {
+            resolvedFormat = "static"
+        } else {
+            resolvedFormat = format
+        }
         let base = template ?? "https://static-cdn.jtvnw.net/emoticons/v2/{{id}}/{{format}}/{{theme_mode}}/{{scale}}"
         let urlString = base
             .replacing("{{id}}", with: id)
-            .replacing("{{format}}", with: format)
+            .replacing("{{format}}", with: resolvedFormat)
             .replacing("{{theme_mode}}", with: theme)
             .replacing("{{scale}}", with: scale)
         return URL(string: urlString)
+    }
+
+    func withFallbackTemplate(_ fallbackTemplate: String?) -> TwitchEmote {
+        guard template == nil, let fallbackTemplate else { return self }
+        return TwitchEmote(
+            id: id,
+            name: name,
+            images: images,
+            format: format,
+            scale: scale,
+            themeMode: themeMode,
+            template: fallbackTemplate,
+            tier: tier,
+            emoteType: emoteType,
+            emoteSetID: emoteSetID
+        )
+    }
+}
+
+extension Array where Element == TwitchEmote {
+    func applyingFallbackTemplate(_ fallbackTemplate: String?) -> [TwitchEmote] {
+        guard let fallbackTemplate else { return self }
+        return map { $0.withFallbackTemplate(fallbackTemplate) }
     }
 }
 
@@ -128,8 +158,8 @@ public struct EmoteImages: Codable, Sendable, Equatable {
         self.url4x = url4x
     }
 
-    /// Custom coding keys — `.convertFromSnakeCase` turns `url_1x` into `url1X` (capital X),
-    /// but our properties use lowercase `url1x`.
+    /// Custom coding keys — `TwitchKeyCase` turns `url_1x` into `url1X` (capital X),
+    /// while these properties use lowercase `url1x`.
     enum CodingKeys: String, CodingKey {
         case url1x = "url1X"
         case url2x = "url2X"

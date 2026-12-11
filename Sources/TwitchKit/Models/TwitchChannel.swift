@@ -67,4 +67,34 @@ public struct TwitchChannel: Codable, Sendable, Equatable {
         self.contentClassificationLabels = contentClassificationLabels
         self.isBrandedContent = isBrandedContent
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case broadcasterID
+        case broadcasterLogin
+        case broadcasterName
+        case title
+        case gameName
+        case gameID
+        case tags
+        case broadcasterLanguage
+        case delay
+        case contentClassificationLabels
+        case isBrandedContent
+    }
+
+    /// Tolerates `"tags": null` (which Twitch sends on channels with no tags).
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        broadcasterID = try container.decode(String.self, forKey: .broadcasterID)
+        broadcasterLogin = try container.decodeIfPresent(String.self, forKey: .broadcasterLogin)
+        broadcasterName = try container.decode(String.self, forKey: .broadcasterName)
+        title = try container.decode(String.self, forKey: .title)
+        gameName = try container.decode(String.self, forKey: .gameName)
+        gameID = try container.decode(String.self, forKey: .gameID)
+        tags = try container.decodeIfPresent([String].self, forKey: .tags) ?? []
+        broadcasterLanguage = try container.decode(String.self, forKey: .broadcasterLanguage)
+        delay = try container.decodeIfPresent(Int.self, forKey: .delay)
+        contentClassificationLabels = try container.decodeIfPresent([String].self, forKey: .contentClassificationLabels)
+        isBrandedContent = try container.decodeIfPresent(Bool.self, forKey: .isBrandedContent)
+    }
 }

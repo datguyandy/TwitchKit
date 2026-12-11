@@ -119,7 +119,13 @@ public actor TwitchAppTokenProvider: TwitchAccessTokenProvider {
 
     /// Requests a token, joining a request that is already in flight.
     private func requestToken() async throws -> OAuthToken {
+        var isRetry = false
         while true {
+            try Task.checkCancellation()
+            if isRetry, let token, !isExpiring(token) {
+                return token
+            }
+            isRetry = true
             let startRevision = revision
             let request = inFlightRequest ?? startRequest()
             let result = await request.result

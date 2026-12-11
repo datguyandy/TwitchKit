@@ -2,41 +2,51 @@
 
 Use ``TwitchKit/TwitchAuth`` to build Twitch authorization URLs, exchange authorization codes, refresh tokens, validate tokens, revoke tokens, and run the device code flow.
 
-## Authorization Code Flow
+## Choosing A Flow
 
-Authorization code flow is the right default for apps that can send the user through Twitch login and receive a redirect URI.
+- **iOS and macOS apps:** use the **Device Code Flow** with an app registered as Client Type *Public*. It requires no client secret and still yields refresh tokens (Twitch does not support PKCE).
+- **Servers and backend services:** use the **Authorization Code Flow** (user tokens) or **Client Credentials Flow** (app tokens), where your client secret stays private. **Never ship a client secret in a client app bundle.**
+- **Browser redirects (`ASWebAuthenticationSession`):** prefer an HTTPS universal-link redirect URI (`.https(host:path:)`) over a custom URL scheme, which another app on the device can claim. Always generate a fresh `state` with ``TwitchKit/TwitchOAuthClient/makeState()`` and verify it on return via ``TwitchKit/TwitchAuth/authenticate(withCallbackURL:expectedState:expectedRedirectURI:)``.
+
+## Device Code Flow (Recommended For Apps)
+
+Register your Twitch app as a *Public* client so you don't embed a client secret in the app bundle:
+
+```swift
+let auth = TwitchAuth(clientID: "<#Client ID#>")
+
+let authorization = try await auth.startDeviceCodeFlow(
+    scopes: [.userReadChat]
+)
+
+print(authorization.userCode, authorization.verificationURI)
+let token = try await auth.pollDeviceCode(authorization, scopes: [.userReadChat])
+```
+
+`pollDeviceCode(_:scopes:)` uses Twitch's returned polling interval, waits through `authorization_pending`, handles `slow_down`, and throws ``TwitchKit/HelixError/deviceCodeRejected(_:)`` when the user denies access or the device code expires. Use ``TwitchKit/TwitchOAuthClient/exchangeDeviceCode(deviceCode:scopes:)`` when you intentionally want one token request instead of a polling loop. Other OAuth error bodies are surfaced as ``TwitchKit/HelixError/oauth(_:)``.
+
+## Authorization Code Flow (Server-Backed Apps)
+
+Use the authorization code flow when a backend server holds your client secret and receives the HTTPS redirect:
 
 ```swift
 let auth = TwitchAuth(
     clientID: "<#Client ID#>",
     clientSecret: "<#Client Secret#>",
-    redirectURI: "myapp://oauth/twitch"
+    redirectURI: "https://auth.example.com/twitch/callback"
 )
 
+let state = TwitchOAuthClient.makeState()
 let authorizationURL = auth.authorizationCodeURL(
     scopes: [.userReadChat, .userWriteChat],
-    state: "<#CSRF Token#>"
+    state: state
 )
 
 try await auth.authenticate(
-    withAuthorizationCode: "<#Code#>"
+    withCallbackURL: callbackURL,
+    expectedState: state
 )
 ```
-
-## Device Code Flow
-
-Device code flow is useful for command-line tools, TV apps, and other clients where a browser redirect is awkward.
-
-```swift
-let authorization = try await auth.startDeviceCodeFlow(
-    scopes: [.userReadChat]
-)
-
-print(authorization.verificationURI)
-let token = try await auth.pollDeviceCode(authorization)
-```
-
-`pollDeviceCode(_:)` uses Twitch's returned polling interval, waits through `authorization_pending`, handles `slow_down`, and stops when the device code expires. Use `exchangeDeviceCode(deviceCode:scopes:)` when you intentionally want one token request instead of a polling loop. OAuth error bodies are surfaced as ``TwitchKit/HelixError/oauth(_:)`` so apps can inspect the Twitch error code and message.
 
 ## Token Storage
 
@@ -106,4 +116,4 @@ Request only the scopes your app needs. Twitch may reject or restrict applicatio
 | Moderate chat | `.moderatorManageBannedUsers`, `.moderatorManageChatMessages` |
 | Create polls or predictions | `.channelManagePolls`, `.channelManagePredictions` |
 
-Exact scopes depend on the endpoint and the authenticated user's relationship to the broadcaster. Use ``TwitchKit/TwitchScope`` for known Twitch scope strings and raw-scope overloads when Twitch adds a new scope before TwitchKit has been updated.
+Exact scopes depend on the endpoint and the authenticated user's relationship to the broadcaster. Use ``TwitchKit/TwitchScope`` for known Twitch scope strings, or pass any future Twitch scope string directly as a string literal or `TwitchScope("...")`.

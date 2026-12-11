@@ -186,21 +186,35 @@ extension EventSubClient {
             let claims = chatRoomClaims[subscription, default: 0]
             chatRoomClaims[subscription] = claims + 1
             if let inFlight = chatRoomInFlightCreates[subscription] {
-                pending.append((subscription, inFlight))
-            } else if claims == 0, !isDesired(subscription) {
+                pending.append((subscription, inFlight.task))
+            } else if !isDesired(subscription) {
                 // Inherits this actor's isolation; the creates run in
                 // parallel because each suspends on its network request.
+                nextChatRoomTaskID &+= 1
+                let taskID = nextChatRoomTaskID
                 let create = Task {
-                    defer { chatRoomInFlightCreates[subscription] = nil }
+                    defer {
+                        if chatRoomInFlightCreates[subscription]?.id == taskID {
+                            chatRoomInFlightCreates[subscription] = nil
+                        }
+                    }
                     // A room that just left may still be deleting it.
-                    _ = await chatRoomInFlightDeletes[subscription]?.result
+                    _ = await chatRoomInFlightDeletes[subscription]?.task.result
+                    // disconnect(forgettingSubscriptions: true) may have run
+                    // while waiting out the delete; never reconnect a signed-out
+                    // client or orphan a subscription from a stale generation.
+                    guard generation == subscriptionGeneration else {
+                        throw HelixError.networkError("EventSub disconnected while joining chat")
+                    }
                     // That delete failed: the subscription is still live and
                     // still room-owned, so this room takes it over.
                     guard !isDesired(subscription) else { return }
                     _ = try await subscribe(subscription)
-                    chatRoomCreatedSubscriptions.insert(subscription)
+                    if generation == subscriptionGeneration {
+                        chatRoomCreatedSubscriptions.insert(subscription)
+                    }
                 }
-                chatRoomInFlightCreates[subscription] = create
+                chatRoomInFlightCreates[subscription] = (id: taskID, task: create)
                 pending.append((subscription, create))
             }
         }
@@ -260,18 +274,27 @@ extension EventSubClient {
         }
 
         let deletes = toRemove.map { subscription in
+            nextChatRoomTaskID &+= 1
+            let taskID = nextChatRoomTaskID
             let delete = Task {
-                defer { chatRoomInFlightDeletes[subscription] = nil }
+                defer {
+                    if chatRoomInFlightDeletes[subscription]?.id == taskID {
+                        chatRoomInFlightDeletes[subscription] = nil
+                    }
+                }
                 do {
                     try await unsubscribe(subscription)
                 } catch {
                     // Still live (the client restored it): keep it room-owned
-                    // so the next room on the channel removes it.
-                    chatRoomCreatedSubscriptions.insert(subscription)
+                    // so the next room on the channel removes it, unless a
+                    // forgetting disconnect already superseded this generation.
+                    if generation == subscriptionGeneration {
+                        chatRoomCreatedSubscriptions.insert(subscription)
+                    }
                     throw error
                 }
             }
-            chatRoomInFlightDeletes[subscription] = delete
+            chatRoomInFlightDeletes[subscription] = (id: taskID, task: delete)
             return delete
         }
         var firstError: (any Error)?

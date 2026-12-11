@@ -181,6 +181,30 @@ public struct GuestStarSettings: Decodable, Sendable, Equatable {
     }
 }
 
+/// The OBS browser source token never appears in `description`, `debugDescription` or `dump(_:)` output.
+extension GuestStarSettings: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String {
+        "GuestStarSettings(isModeratorSendLiveEnabled: \(isModeratorSendLiveEnabled), slotCount: \(slotCount), isBrowserSourceAudioEnabled: \(isBrowserSourceAudioEnabled), groupLayout: \(groupLayout ?? "nil"), layout: \(layout ?? "nil"), browserSourceToken: \(redactedPlaceholder))"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(
+            self,
+            children: [
+                "isModeratorSendLiveEnabled": isModeratorSendLiveEnabled,
+                "slotCount": slotCount,
+                "isBrowserSourceAudioEnabled": isBrowserSourceAudioEnabled,
+                "groupLayout": groupLayout as Any,
+                "layout": layout as Any,
+                "browserSourceToken": redactedPlaceholder,
+            ],
+            displayStyle: .struct
+        )
+    }
+}
+
 public struct GuestStarSettingsUpdate: Sendable, Equatable {
     public let isModeratorSendLiveEnabled: Bool?
     public let slotCount: Int?

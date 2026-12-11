@@ -20,8 +20,13 @@ public struct URLSessionHTTPClient: HTTPClient {
     }
 
     /// A shared session with no URL cache, cookie storage or credential
-    /// storage, that ignores locally cached data.
-    public static let ephemeralSession: URLSession = URLSession(configuration: ephemeralConfiguration())
+    /// storage, that ignores locally cached data and refuses HTTP redirects
+    /// so credentials and OAuth POST bodies are never replayed elsewhere.
+    public static let ephemeralSession: URLSession = URLSession(
+        configuration: ephemeralConfiguration(),
+        delegate: EphemeralSessionDelegate.shared,
+        delegateQueue: nil
+    )
 
     /// The configuration behind ``ephemeralSession``: start from it to build
     /// a session of your own that keeps the same privacy properties.
@@ -39,5 +44,22 @@ public struct URLSessionHTTPClient: HTTPClient {
     @concurrent
     public func data(for request: URLRequest) async throws -> (Data, URLResponse) {
         try await session.data(for: request)
+    }
+}
+
+/// Refuses HTTP 3xx redirects on TwitchKit's default session so `Authorization`,
+/// `Client-Id`, and form-encoded OAuth POST bodies are never replayed to a
+/// redirect target.
+private final class EphemeralSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    static let shared = EphemeralSessionDelegate()
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }

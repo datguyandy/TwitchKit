@@ -135,7 +135,7 @@ public struct EventSubSubscriptionRecord: Decodable, Sendable, Equatable {
 }
 
 /// EventSub subscription status returned by Twitch.
-public enum EventSubSubscriptionStatus: Codable, RawRepresentable, Sendable, Equatable {
+public enum EventSubSubscriptionStatus: Codable, RawRepresentable, Sendable, Hashable {
     case enabled
     case webhookCallbackVerificationPending
     case webhookCallbackVerificationFailed

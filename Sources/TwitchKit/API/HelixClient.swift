@@ -94,41 +94,38 @@ public struct HelixClient: Sendable {
         acceptedStatusCodes: Set<Int> = [200],
         fallbackMessage: String = "Helix response expected"
     ) async throws -> Data {
+        try await requestRawDataWithMetadata(
+            endpoint: endpoint,
+            method: method,
+            queryItems: queryItems,
+            body: body,
+            acceptedStatusCodes: acceptedStatusCodes,
+            fallbackMessage: fallbackMessage
+        ).data
+    }
+
+    @concurrent
+    func requestRawDataWithMetadata(
+        endpoint: String,
+        method: String = "GET",
+        queryItems: [URLQueryItem]? = nil,
+        body: Data? = nil,
+        acceptedStatusCodes: Set<Int> = [200],
+        fallbackMessage: String = "Helix response expected"
+    ) async throws -> (data: Data, metadata: HelixResponseMetadata) {
         let response = try await sendAuthenticatedRequest(
             endpoint: endpoint,
             method: method,
             queryItems: queryItems,
             body: body
         )
-        _ = try validateSuccess(
+        let metadata = try validateSuccess(
             data: response.data,
             response: response.httpResponse,
             acceptedStatusCodes: acceptedStatusCodes,
             fallbackMessage: fallbackMessage
         )
-        return response.data
-    }
-
-    @concurrent
-    func requestAccepted(
-        endpoint: String,
-        method: String,
-        queryItems: [URLQueryItem]? = nil,
-        body: Data? = nil,
-        fallbackMessage: String
-    ) async throws {
-        let response = try await sendAuthenticatedRequest(
-            endpoint: endpoint,
-            method: method,
-            queryItems: queryItems,
-            body: body
-        )
-        try validateSuccess(
-            data: response.data,
-            response: response.httpResponse,
-            acceptedStatusCodes: [202],
-            fallbackMessage: fallbackMessage
-        )
+        return (response.data, metadata)
     }
 
     func pagedRequest<T: Decodable & Sendable>(
@@ -167,8 +164,8 @@ public struct HelixClient: Sendable {
             urlRequest.timeoutInterval = timeoutInterval
         }
 
-        let token = try await tokenProvider.accessToken()
-        urlRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        var currentToken = try await tokenProvider.accessToken()
+        urlRequest.setValue("Bearer \(currentToken)", forHTTPHeaderField: "Authorization")
         urlRequest.setValue(clientID, forHTTPHeaderField: "Client-Id")
         if body != nil {
             urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -176,31 +173,34 @@ public struct HelixClient: Sendable {
 
         do {
             var (data, httpResponse) = try await send(urlRequest)
-
-            if httpResponse.statusCode == 401 {
-                let unauthorizedError = decodedAPIError(from: data)
-                guard Self.isTokenRejection(unauthorizedError) else {
-                    // A new token can't fix a missing scope or an ID
-                    // mismatch; surface Twitch's message instead.
-                    logger.warning("Helix \(method, privacy: .public) \(endpoint, privacy: .public) returned 401 that a token refresh can't fix")
-                    throw HelixError.unauthorized(unauthorizedError)
-                }
-                logger.warning("Helix \(method, privacy: .public) \(endpoint, privacy: .public) returned 401; refreshing token and retrying")
-                do {
-                    try await tokenProvider.refreshIfNeeded(rejectedAccessToken: token)
-                } catch HelixError.unauthorized(.none) {
-                    // No refresh token, so nothing can renew it. Report
-                    // Twitch's rejection rather than the provider's.
-                    throw HelixError.unauthorized(unauthorizedError)
-                }
-                let newToken = try await tokenProvider.accessToken()
-                urlRequest.setValue("Bearer \(newToken)", forHTTPHeaderField: "Authorization")
-                (data, httpResponse) = try await send(urlRequest)
-            }
-
+            var hasRefreshedToken = false
             var rateLimitRetries = 0
             var retriedServiceUnavailable = false
+
             while true {
+                if httpResponse.statusCode == 401, !hasRefreshedToken {
+                    let unauthorizedError = decodedAPIError(from: data)
+                    guard Self.isTokenRejection(unauthorizedError) else {
+                        // A new token can't fix a missing scope or an ID
+                        // mismatch; surface Twitch's message instead.
+                        logger.warning("Helix \(method, privacy: .public) \(endpoint, privacy: .public) returned 401 that a token refresh can't fix")
+                        throw HelixError.unauthorized(unauthorizedError)
+                    }
+                    hasRefreshedToken = true
+                    logger.warning("Helix \(method, privacy: .public) \(endpoint, privacy: .public) returned 401; refreshing token and retrying")
+                    do {
+                        try await tokenProvider.refreshIfNeeded(rejectedAccessToken: currentToken)
+                    } catch HelixError.unauthorized(.none) {
+                        // No refresh token, so nothing can renew it. Report
+                        // Twitch's rejection rather than the provider's.
+                        throw HelixError.unauthorized(unauthorizedError)
+                    }
+                    currentToken = try await tokenProvider.accessToken()
+                    urlRequest.setValue("Bearer \(currentToken)", forHTTPHeaderField: "Authorization")
+                    (data, httpResponse) = try await send(urlRequest)
+                    continue
+                }
+
                 if httpResponse.statusCode == 429,
                    rateLimitRetries < retryPolicy.rateLimitRetries,
                    let delay = Self.rateLimitRetryDelay(for: httpResponse, policy: retryPolicy) {
@@ -209,6 +209,10 @@ public struct HelixClient: Sendable {
                     rateLimitRetries += 1
                     logger.warning("Helix \(method, privacy: .public) \(endpoint, privacy: .public) returned 429; retrying in \(delay.components.seconds, privacy: .public)s")
                     try await Task.sleep(for: delay)
+                    // Refresh Authorization header in case the token expired
+                    // or rotated during the backoff sleep.
+                    currentToken = try await tokenProvider.accessToken()
+                    urlRequest.setValue("Bearer \(currentToken)", forHTTPHeaderField: "Authorization")
                     (data, httpResponse) = try await send(urlRequest)
                     continue
                 }
@@ -223,6 +227,8 @@ public struct HelixClient: Sendable {
                     // within milliseconds of the first 503, and the jitter keeps
                     // a fleet of clients from retrying in lockstep.
                     try await Task.sleep(for: .milliseconds(Int.random(in: 100...400)))
+                    currentToken = try await tokenProvider.accessToken()
+                    urlRequest.setValue("Bearer \(currentToken)", forHTTPHeaderField: "Authorization")
                     (data, httpResponse) = try await send(urlRequest)
                     continue
                 }
@@ -261,13 +267,13 @@ public struct HelixClient: Sendable {
     /// subscription limits also answer 429), so waiting can't help and it is
     /// surfaced at once, as is a wait longer than `maxRateLimitDelay`.
     static func rateLimitRetryDelay(for response: HTTPURLResponse, policy: HelixRetryPolicy) -> Duration? {
+        let serverDate = response.value(forHTTPHeaderField: "Date").flatMap(httpDate(from:))
         let rateLimit = HelixRateLimit(
             limit: intHeader("Ratelimit-Limit", from: response),
             remaining: intHeader("Ratelimit-Remaining", from: response),
             resetAt: intHeader("Ratelimit-Reset", from: response).map { Date(timeIntervalSince1970: TimeInterval($0)) },
-            retryAfter: intHeader("Retry-After", from: response)
+            retryAfter: retryAfterSeconds(from: response, relativeTo: serverDate ?? .now)
         )
-        let serverDate = response.value(forHTTPHeaderField: "Date").flatMap(httpDate(from:))
         return rateLimitRetryDelay(for: rateLimit, serverDate: serverDate, policy: policy)
     }
 
@@ -329,6 +335,7 @@ public struct HelixClient: Sendable {
                 total: decoded.total,
                 totalCost: decoded.totalCost,
                 maxTotalCost: decoded.maxTotalCost,
+                template: decoded.template,
                 metadata: metadata
             )
         } catch {
@@ -405,16 +412,34 @@ public struct HelixClient: Sendable {
     }
 
     private func rateLimit(from response: HTTPURLResponse) -> HelixRateLimit {
-        HelixRateLimit(
+        let serverDate = response.value(forHTTPHeaderField: "Date").flatMap(Self.httpDate(from:))
+        return HelixRateLimit(
             limit: Self.intHeader("Ratelimit-Limit", from: response),
             remaining: Self.intHeader("Ratelimit-Remaining", from: response),
             resetAt: Self.intHeader("Ratelimit-Reset", from: response).map { Date(timeIntervalSince1970: TimeInterval($0)) },
-            retryAfter: Self.intHeader("Retry-After", from: response)
+            retryAfter: Self.retryAfterSeconds(from: response, relativeTo: serverDate ?? .now)
         )
     }
 
     private func responseMetadata(from response: HTTPURLResponse) -> HelixResponseMetadata {
         HelixResponseMetadata(statusCode: response.statusCode, rateLimit: rateLimit(from: response))
+    }
+
+    /// Parses RFC 9110 `Retry-After` as either integer delta-seconds or an HTTP-date.
+    private static func retryAfterSeconds(from response: HTTPURLResponse, relativeTo referenceDate: Date) -> Int? {
+        guard let raw = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespaces),
+              !raw.isEmpty
+        else { return nil }
+        if let seconds = Int(raw) {
+            return seconds
+        }
+        guard let targetDate = httpDate(from: raw) else { return nil }
+        let interval = targetDate.timeIntervalSince(referenceDate)
+        guard interval.isFinite else { return nil }
+        let rounded = ceil(interval)
+        if rounded <= 0 { return 0 }
+        if rounded >= Double(Int.max) { return Int.max }
+        return Int(rounded)
     }
 
     private static func intHeader(_ field: String, from response: HTTPURLResponse) -> Int? {

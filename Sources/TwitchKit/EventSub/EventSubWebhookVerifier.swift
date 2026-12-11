@@ -63,8 +63,10 @@ public struct EventSubWebhookVerifier: Sendable {
     ///
     /// A captured webhook request carries a signature that stays valid forever, so an attacker
     /// can replay it long after Twitch sent it. Checking freshness alongside the signature
-    /// closes that gap; Twitch recommends rejecting messages older than 10 minutes, which is
-    /// the default `maxAge`. See ``isTimestampFresh(_:maxAge:now:)`` for the freshness rules.
+    /// rejects stale replays; Twitch recommends rejecting messages older than 10 minutes, which is
+    /// the default `maxAge`. To block replays within that freshness window as well, also track
+    /// and skip already-processed `Twitch-Eventsub-Message-Id` values in your webhook handler.
+    /// See ``isTimestampFresh(_:maxAge:now:)`` for the freshness rules.
     /// Use ``isSignatureValid(messageID:timestamp:body:signature:)`` only when you check
     /// freshness yourself.
     public func isValid(
@@ -108,16 +110,20 @@ public struct EventSubWebhookVerifier: Sendable {
         signature: String,
         secret: String
     ) -> Bool {
-        var message = Data()
-        message.reserveCapacity(messageID.utf8.count + timestamp.utf8.count + body.count)
-        message.append(contentsOf: messageID.utf8)
-        message.append(contentsOf: timestamp.utf8)
-        message.append(body)
+        guard !messageID.isEmpty,
+              (try? validateSecret(secret)) != nil,
+              let signatureBytes = signatureBytes(from: signature)
+        else {
+            return false
+        }
 
         let key = SymmetricKey(data: Data(secret.utf8))
-        let authenticationCode = HMAC<SHA256>.authenticationCode(for: message, using: key)
-        guard let signatureBytes = signatureBytes(from: signature) else { return false }
-        return constantTimeEqual(authenticationCode, signatureBytes)
+        var hmac = HMAC<SHA256>(key: key)
+        hmac.update(data: Data(messageID.utf8))
+        hmac.update(data: Data(timestamp.utf8))
+        hmac.update(data: body)
+        let authenticationCode = hmac.finalize()
+        return authenticationCode == signatureBytes
     }
 
     /// Returns `true` when the EventSub webhook request signature matches the request body
@@ -125,8 +131,10 @@ public struct EventSubWebhookVerifier: Sendable {
     ///
     /// A captured webhook request carries a signature that stays valid forever, so an attacker
     /// can replay it long after Twitch sent it. Checking freshness alongside the signature
-    /// closes that gap; Twitch recommends rejecting messages older than 10 minutes, which is
-    /// the default `maxAge`. See ``isTimestampFresh(_:maxAge:now:)`` for the freshness rules.
+    /// rejects stale replays; Twitch recommends rejecting messages older than 10 minutes, which is
+    /// the default `maxAge`. To block replays within that freshness window as well, also track
+    /// and skip already-processed `Twitch-Eventsub-Message-Id` values in your webhook handler.
+    /// See ``isTimestampFresh(_:maxAge:now:)`` for the freshness rules.
     public static func isValid(
         messageID: String,
         timestamp: String,
@@ -146,15 +154,17 @@ public struct EventSubWebhookVerifier: Sendable {
     /// A valid signature alone does not stop replay attacks: a captured request verifies
     /// forever. Twitch therefore recommends rejecting messages whose timestamp is older than
     /// 10 minutes, which is the default `maxAge`. A timestamp is fresh when
-    /// `now - timestamp <= maxAge`. Unparseable timestamps are rejected. Timestamps up to
-    /// 5 minutes in the future are accepted to tolerate clock skew; anything further in the
-    /// future is rejected.
+    /// `now - timestamp <= maxAge`. Unparseable timestamps and negative `maxAge` values are
+    /// rejected. Timestamps up to 5 minutes in the future are accepted to tolerate clock skew;
+    /// anything further in the future is rejected.
     public static func isTimestampFresh(
         _ timestamp: String,
         maxAge: Duration = .seconds(600),
         now: Date = .now
     ) -> Bool {
-        guard let date = TwitchDateParser.date(from: timestamp) else { return false }
+        guard maxAge >= .zero,
+              let date = TwitchDateParser.date(from: timestamp)
+        else { return false }
 
         let age = now.timeIntervalSince(date)
         guard age >= -allowedFutureSkew else { return false }
@@ -200,16 +210,6 @@ public struct EventSubWebhookVerifier: Sendable {
         case 97...102: byte - 87
         default: nil
         }
-    }
-
-    private static func constantTimeEqual(_ lhs: HMAC<SHA256>.MAC, _ rhs: [UInt8]) -> Bool {
-        guard rhs.count == SHA256.byteCount else { return false }
-
-        var difference: UInt8 = 0
-        for (left, right) in zip(lhs, rhs) {
-            difference |= left ^ right
-        }
-        return difference == 0
     }
 }
 

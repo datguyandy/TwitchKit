@@ -10,11 +10,13 @@ public enum KeychainError: Error, Sendable, Equatable {
     case saveFailed(OSStatus)
     /// Reading the token failed with this `OSStatus`.
     case loadFailed(OSStatus)
+    /// Deleting the token failed with this `OSStatus`.
+    case deleteFailed(OSStatus)
 
     /// The Security framework status code.
     public var status: OSStatus {
         switch self {
-        case .saveFailed(let status), .loadFailed(let status): status
+        case .saveFailed(let status), .loadFailed(let status), .deleteFailed(let status): status
         }
     }
 
@@ -100,6 +102,16 @@ enum KeychainStore {
         addQuery[kSecAttrAccessible as String] = accessibility
 
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        if addStatus == errSecDuplicateItem {
+            // A concurrent writer (e.g. an app extension sharing this access
+            // group) inserted the item between SecItemUpdate and SecItemAdd.
+            let retryStatus = SecItemUpdate(query as CFDictionary, updateAttributes(data: data) as CFDictionary)
+            guard retryStatus == errSecSuccess else {
+                logger.error("Keychain retry update failed: OSStatus \(retryStatus, privacy: .public)")
+                throw KeychainError.saveFailed(retryStatus)
+            }
+            return
+        }
         guard addStatus == errSecSuccess else {
             logger.error("Keychain add failed: OSStatus \(addStatus, privacy: .public)")
             throw KeychainError.saveFailed(addStatus)
@@ -131,11 +143,23 @@ enum KeychainStore {
         return legacyData
     }
 
-    static func delete(key: String, accessGroup: String? = nil) {
+    static func delete(key: String, accessGroup: String? = nil) throws {
         // Delete both the service-scoped item and any legacy no-service
         // item, so logout can never leave a stale legacy token behind.
-        delete(query: query(key: key, accessGroup: accessGroup))
-        delete(query: query(key: key, accessGroup: accessGroup, scopedToService: false))
+        var firstError: KeychainError?
+        do {
+            try delete(query: query(key: key, accessGroup: accessGroup))
+        } catch let error as KeychainError {
+            firstError = error
+        }
+        do {
+            try delete(query: query(key: key, accessGroup: accessGroup, scopedToService: false))
+        } catch let error as KeychainError {
+            firstError = firstError ?? error
+        }
+        if let firstError {
+            throw firstError
+        }
     }
 
     private static func copyData(matching query: [String: Any]) throws -> Data? {
@@ -154,10 +178,11 @@ enum KeychainStore {
         return result as? Data
     }
 
-    private static func delete(query: [String: Any]) {
+    private static func delete(query: [String: Any]) throws {
         let status = SecItemDelete(query as CFDictionary)
         if status != errSecSuccess && status != errSecItemNotFound {
-            logger.warning("Keychain delete returned OSStatus \(status, privacy: .public)")
+            logger.error("Keychain delete failed: OSStatus \(status, privacy: .public)")
+            throw KeychainError.deleteFailed(status)
         }
     }
 }
